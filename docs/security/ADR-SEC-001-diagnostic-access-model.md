@@ -276,10 +276,12 @@ from inside the `production-debug` pod (image `0.2.0`) and by impersonation:
    reaper is not running, for example when its image cannot be pulled, so
    watch for failed `prod-debug-grant-reaper` Jobs. Grants made before this
    change have no expiry; the reaper removes them on its first run.
-3. **No API audit trail yet.** The kubernetes-in-finance cluster does not
-   enable API server audit logging, so grants, revokes and the identity's
-   reads are not recorded server-side. Follow-up: an audit policy in the
-   kubeadm configuration.
+3. **Resolved: API audit trail.** Since 2026-11-28 the kubernetes-in-finance
+   control planes log grants, revokes and the diagnostic identity's reads,
+   attributed and without Secret bodies (kubernetes-in-finance
+   `docs/changes/CHG-2026-11-27-apiserver-audit.md`). Remaining limit: the
+   policy is matched before impersonation, so `kubectl --as` reads are not
+   logged; test with a real token.
 4. **Layer 1 is standing.** Node and namespace objects expose node names,
    addresses, capacity and namespace names cluster-wide. This is accepted,
    because it is needed to triage node pressure before a namespace is known.

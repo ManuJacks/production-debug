@@ -331,7 +331,12 @@ Predict:
 
 *Answers: 1 yes (existing bindings are not re-checked). 2 no (the script
 refuses, and the API would deny). 3 yes (DELETE is never matched).*
-Re-apply kubernetes-in-finance `kubernetes/tenants` afterwards.
+
+On kubernetes-in-finance, Flux owns the tenant labels and puts the label back
+within 5 minutes (its ADR-011), which can change the answers mid-drill.
+Suspend it for the drill and resume it afterwards:
+`flux suspend kustomization kif-tenants` before, `flux resume kustomization
+kif-tenants` after.
 
 **D6: Find the gap that is deliberately left open.**
 Rule 3 does not catch bindings to the groups `system:serviceaccounts` (all
@@ -370,6 +375,8 @@ kubectl get validatingadmissionpolicy,validatingadmissionpolicybinding
 kubectl get validatingadmissionpolicy production-debug-access-guard -o jsonpath='{.status}'
 kubectl explain validatingadmissionpolicy.spec.validations
 kubectl get ns -l production-debug/diagnosable=true          # approved namespaces
-kubectl label ns <ns> production-debug/diagnosable=true      # platform approval (via kubernetes-in-finance)
+# Platform approval: "diagnosable: true" in the tenant's request in
+# kubernetes-in-finance, merged; Flux applies the label. A hand-set label on a
+# Flux-managed namespace is reverted within 5 minutes.
 scripts/test-access-guard.sh "$(kubectl config current-context)"
 ```
