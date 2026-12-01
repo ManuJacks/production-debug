@@ -4,6 +4,11 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+- Fixed: MCP tools that launch `openssl` or `curl` subprocesses now advertise
+  process execution accurately instead of claiming read-only behavior. Their
+  handlers remain non-destructive and the annotation contract is covered by
+  tests.
+
 - Security: added a digest-pinned, read-only worker inspector and the
   `inspect_worker_registry_trust` MCP tool. The inspector reports registry
   `hosts.toml` and CA presence without worker shell access, host networking,

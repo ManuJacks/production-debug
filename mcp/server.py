@@ -900,12 +900,12 @@ def inspect_worker_registry_trust(
 
 @_decorator_source.tool(
     name="check_tls_handshake",
-    description="Inspect certificate chain, validity, and verification status for a TLS endpoint.",
+    description="Run openssl to inspect certificate chain and verification status for a TLS endpoint.",
     annotations={
         "title": "TLS Handshake Check",
-        "readOnlyHint": True,
+        "readOnlyHint": False,
         "destructiveHint": False,
-        "idempotentHint": True,
+        "idempotentHint": False,
         "openWorldHint": True,
     },
 )
@@ -921,12 +921,12 @@ def check_tls_handshake(
 
 @_decorator_source.tool(
     name="probe_registry_v2",
-    description="Probe an OCI Registry /v2/ endpoint with TLS verification inspection.",
+    description="Run curl to probe an OCI Registry /v2/ endpoint with TLS verification inspection.",
     annotations={
         "title": "OCI Registry V2 Probe",
-        "readOnlyHint": True,
+        "readOnlyHint": False,
         "destructiveHint": False,
-        "idempotentHint": True,
+        "idempotentHint": False,
         "openWorldHint": True,
     },
 )
@@ -942,12 +942,12 @@ def probe_registry_v2(
 
 @_decorator_source.tool(
     name="jenkins_get_job_info",
-    description="Fetch read-only metadata about a Jenkins job or build from the controller.",
+    description="Run curl to fetch Jenkins job or build metadata without issuing a Jenkins mutation.",
     annotations={
         "title": "Jenkins Job Info",
-        "readOnlyHint": True,
+        "readOnlyHint": False,
         "destructiveHint": False,
-        "idempotentHint": True,
+        "idempotentHint": False,
         "openWorldHint": True,
     },
 )
