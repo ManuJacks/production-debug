@@ -4,6 +4,13 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+- Security: added a digest-pinned, read-only worker inspector and the
+  `inspect_worker_registry_trust` MCP tool. The inspector reports registry
+  `hosts.toml` and CA presence without worker shell access, host networking,
+  service-account tokens, or write permissions. CI now verifies the image
+  digest, scans the pinned image, renders security assertions, and deploys the
+  inspector in the Kind end-to-end check. See `docs/WORKER_INSPECTOR.md`.
+
 - Docs: brought in line with the kubernetes-in-finance platform as of 2026-11-30. ADR-SEC-001 residual risk 3 (no API audit trail) is marked resolved, with the remaining `--as` limit. The admission-policy guide no longer tells operators to label tenant namespaces by hand: Flux now owns those labels and reverts hand edits, so drill D5 suspends Flux for the drill and the command reference points to the tenant request.
 
 - Security: diagnostic grants now expire. `grant-incident-access.sh grant` takes `--ttl` (default 4h, 5m to 24h) and sets `production-debug/expires-at` on both bindings; granting again replaces them. The admission guard gains Rule 4 (a new grant must expire within 24 h of creation, plus 10 min for clock skew) and Rule 5 (an existing grant's expiry cannot be changed). The new `prod-debug-grant-reaper` CronJob (`k8s/grant-reaper.yaml`, also in `gitops/base`) deletes expired grants every 5 minutes, and grants without a valid expiry too. Its ClusterRole can only list RoleBindings and delete those named `prod-debug-reader` or `prod-debug-log-reader`. `check` shows the expiry. `scripts/test-access-guard.sh` now has 27 live cases. Resolves ADR-SEC-001 §7 item 2. **Operator impact:** grants made before this change have no expiry and are removed on the reaper's first run; a RoleBinding to a production-debug role made by hand needs the annotation.
