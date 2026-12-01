@@ -13,6 +13,7 @@ import base64
 import json
 import subprocess
 import tarfile
+import yaml
 from pathlib import Path
 from unittest.mock import patch
 
@@ -30,6 +31,7 @@ from mcp.server import (
     check_tls_handshake_impl,
     generate_incident_bundle,
     generate_incident_bundle_impl,
+    inspect_worker_registry_trust_impl,
     jenkins_get_job_info_impl,
     k8s_describe_pod,
     k8s_get_events,
@@ -369,6 +371,45 @@ class TestFailureHandlingAndTimeoutResilience:
         res = check_tls_handshake_impl("10.97.0.1", port=99999)
         assert res["status"] == "error"
         assert "Invalid port number" in res["error"]
+
+    def test_worker_registry_inspector_validation(self):
+        res = inspect_worker_registry_trust_impl("worker-1;id")
+        assert res["status"] == "error"
+        res = inspect_worker_registry_trust_impl("worker-1", "https://evil.example")
+        assert res["status"] == "error"
+
+    def test_worker_registry_inspector_reads_structured_evidence(self):
+        with patch(
+            "mcp.server._run_kubectl",
+            side_effect=[
+                {"status": "success", "output": "inspector-worker-1"},
+                {
+                    "status": "success",
+                    "output": '{"schema_version":1,"registry":"10.97.0.1:5443",'
+                    '"hosts_config_present":true,"ca_file_present":true,'
+                    '"ca_reference_present":true,"ca_sha256":"abc"}',
+                },
+            ],
+        ) as run_kubectl:
+            res = inspect_worker_registry_trust_impl("worker-1")
+        assert res["status"] == "success"
+        assert res["evidence"]["ca_reference_present"] is True
+        assert run_kubectl.call_args_list[0].args[0][0:2] == ["get", "pods"]
+        assert run_kubectl.call_args_list[1].args[0][0] == "logs"
+
+    def test_worker_inspector_manifest_is_pinned_and_read_only(self):
+        manifest = list(yaml.safe_load_all(
+            Path("k8s/worker-inspector.yaml").read_text()
+        ))
+        daemonset = manifest[2]
+        container = daemonset["spec"]["template"]["spec"]["containers"][0]
+        assert "@sha256:" in container["image"]
+        assert container["securityContext"]["readOnlyRootFilesystem"] is True
+        assert container["securityContext"]["allowPrivilegeEscalation"] is False
+        assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
+        assert daemonset["spec"]["template"]["spec"]["automountServiceAccountToken"] is False
+        mount = container["volumeMounts"][0]
+        assert mount["readOnly"] is True
 
     def test_check_tls_handshake_success_and_failure_parsing(self):
         fake_output = (
