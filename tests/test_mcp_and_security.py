@@ -28,16 +28,19 @@ from mcp.server import (
     capture_network_trace_summary_impl,
     check_azure_workload_identity,
     check_azure_workload_identity_impl,
+    check_tls_handshake,
     check_tls_handshake_impl,
     generate_incident_bundle,
     generate_incident_bundle_impl,
     inspect_worker_registry_trust_impl,
+    jenkins_get_job_info,
     jenkins_get_job_info_impl,
     k8s_describe_pod,
     k8s_get_events,
     k8s_get_pod_logs,
     k8s_list_pods,
     probe_registry_v2_impl,
+    probe_registry_v2,
     run_dns_probe,
     run_dns_probe_impl,
 )
@@ -110,6 +113,13 @@ class TestMCPToolAnnotations:
                 assert required_keys.issubset(annotations.keys())
                 for key in required_keys:
                     assert isinstance(annotations[key], bool)
+
+    def test_external_probe_tools_advertise_process_execution(self):
+        for tool in (check_tls_handshake, probe_registry_v2, jenkins_get_job_info):
+            annotations = getattr(tool, "_mcp_annotations")
+            assert annotations["readOnlyHint"] is False
+            assert annotations["destructiveHint"] is False
+            assert annotations["idempotentHint"] is False
 
 
 class TestInputSanitizationAndInjectionSafety:
