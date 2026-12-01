@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 from mcp.server import (
     AZURE_IDENTITY_ANNOTATIONS,
@@ -27,12 +28,16 @@ from mcp.server import (
     capture_network_trace_summary_impl,
     check_azure_workload_identity,
     check_azure_workload_identity_impl,
+    check_tls_handshake_impl,
     generate_incident_bundle,
     generate_incident_bundle_impl,
+    inspect_worker_registry_trust_impl,
+    jenkins_get_job_info_impl,
     k8s_describe_pod,
     k8s_get_events,
     k8s_get_pod_logs,
     k8s_list_pods,
+    probe_registry_v2_impl,
     run_dns_probe,
     run_dns_probe_impl,
 )
@@ -355,3 +360,138 @@ class TestFailureHandlingAndTimeoutResilience:
             res = check_azure_workload_identity_impl()
             assert res["azure_workload_identity"]["configured"] is False
             assert res["imds_probe"]["reachable"] is False
+
+    def test_check_tls_handshake_validation(self):
+        # Invalid host with injection attempt
+        res = check_tls_handshake_impl("10.97.0.1; rm -rf /")
+        assert res["status"] == "error"
+        assert "Invalid host format" in res["error"]
+
+        # Invalid port
+        res = check_tls_handshake_impl("10.97.0.1", port=99999)
+        assert res["status"] == "error"
+        assert "Invalid port number" in res["error"]
+
+    def test_worker_registry_inspector_validation(self):
+        res = inspect_worker_registry_trust_impl("worker-1;id")
+        assert res["status"] == "error"
+        res = inspect_worker_registry_trust_impl("worker-1", "https://evil.example")
+        assert res["status"] == "error"
+
+    def test_worker_registry_inspector_reads_structured_evidence(self):
+        with patch(
+            "mcp.server._run_kubectl",
+            side_effect=[
+                {"status": "success", "output": "inspector-worker-1"},
+                {
+                    "status": "success",
+                    "output": '{"schema_version":1,"registry":"10.97.0.1:5443",'
+                    '"hosts_config_present":true,"ca_file_present":true,'
+                    '"ca_reference_present":true,"ca_sha256":"abc"}',
+                },
+            ],
+        ) as run_kubectl:
+            res = inspect_worker_registry_trust_impl("worker-1")
+        assert res["status"] == "success"
+        assert res["evidence"]["ca_reference_present"] is True
+        assert run_kubectl.call_args_list[0].args[0][0:2] == ["get", "pods"]
+        assert run_kubectl.call_args_list[1].args[0][0] == "logs"
+
+    def test_worker_inspector_manifest_is_pinned_and_read_only(self):
+        manifest = list(
+            yaml.safe_load_all(Path("k8s/worker-inspector.yaml").read_text())
+        )
+        daemonset = manifest[2]
+        container = daemonset["spec"]["template"]["spec"]["containers"][0]
+        assert "@sha256:" in container["image"]
+        assert container["securityContext"]["readOnlyRootFilesystem"] is True
+        assert container["securityContext"]["allowPrivilegeEscalation"] is False
+        assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
+        assert (
+            daemonset["spec"]["template"]["spec"]["automountServiceAccountToken"]
+            is False
+        )
+        mount = container["volumeMounts"][0]
+        assert mount["readOnly"] is True
+
+    def test_check_tls_handshake_success_and_failure_parsing(self):
+        fake_output = (
+            "CONNECTED(00000003)\n"
+            "depth=0 C = US, CN = 10.97.0.1\n"
+            "verify error:num=21:unable to verify the first certificate\n"
+            "verify return:1\n"
+            "subject=C = US, CN = 10.97.0.1\n"
+            "issuer=C = US, O = Kif Internal, CN = Kif Root CA\n"
+            "---\n"
+            "Verify return code: 21 (unable to verify the first certificate)\n"
+        )
+        with (
+            patch("shutil.which", return_value="/usr/bin/openssl"),
+            patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["openssl"], 0, stdout=fake_output, stderr=""
+                ),
+            ),
+        ):
+            res = check_tls_handshake_impl("10.97.0.1", port=5443)
+            assert res["status"] == "success"
+            assert res["verified"] is False
+            assert res["verify_code"] == "21"
+            assert "unable to verify the first certificate" in res["verify_message"]
+            assert len(res["chain_subjects"]) >= 1
+            assert len(res["chain_issuers"]) >= 1
+
+    def test_probe_registry_v2_tls_failure_detected(self):
+        fake_stderr = (
+            "* ALPN: curl offers h2,http/1.1\n"
+            "* TLSv1.3 (OUT), TLS handshake, Client hello (1):\n"
+            "* TLSv1.3 (IN), TLS handshake, Server hello (2):\n"
+            "* SSL certificate problem: certificate signed by unknown authority\n"
+        )
+        with (
+            patch("shutil.which", return_value="/usr/bin/curl"),
+            patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["curl"], 60, stdout="", stderr=fake_stderr
+                ),
+            ),
+        ):
+            res = probe_registry_v2_impl("10.97.0.1", port=5443)
+            assert res["status"] == "failed"
+            assert res["tls_error"] is not None
+            assert "unknown authority" in res["tls_error"]
+
+    def test_jenkins_get_job_info_endpoint_resolution(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"name": "smoke-test", "builds": []}),
+                stderr="",
+            )
+
+        with (
+            patch("shutil.which", return_value="/usr/bin/curl"),
+            patch("subprocess.run", side_effect=fake_run),
+            patch.dict(
+                "os.environ", {"JENKINS_USER": "admin", "JENKINS_TOKEN": "token123"}
+            ),
+        ):
+            res = jenkins_get_job_info_impl(
+                jenkins_url="http://jenkins.kif.io:8080",
+                job_name="platform-registry-smoke-test",
+                build_id=26,
+            )
+            assert res["status"] == "success"
+            assert (
+                "http://jenkins.kif.io:8080/job/platform-registry-smoke-test/26/api/json"
+                in calls[0]
+            )
+            assert "-u" in calls[0]
+            assert "admin:token123" in calls[0]
+            assert res["data"]["name"] == "smoke-test"

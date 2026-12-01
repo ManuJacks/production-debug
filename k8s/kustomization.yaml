@@ -6,3 +6,4 @@ resources:
   - admission-policy.yaml
   - grant-reaper.yaml
   - debug-pod.yaml
+  - worker-inspector.yaml
