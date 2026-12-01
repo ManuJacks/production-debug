@@ -39,8 +39,8 @@ from mcp.server import (
     k8s_get_events,
     k8s_get_pod_logs,
     k8s_list_pods,
-    probe_registry_v2_impl,
     probe_registry_v2,
+    probe_registry_v2_impl,
     run_dns_probe,
     run_dns_probe_impl,
 )
