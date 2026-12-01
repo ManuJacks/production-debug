@@ -6,6 +6,7 @@ resources:
   - admission-policy.yaml
   - grant-reaper.yaml
   - debug-pod.yaml
+  - ../../k8s/worker-inspector.yaml
   - network-policy.yaml
 
 images:
