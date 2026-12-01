@@ -13,11 +13,11 @@ import base64
 import json
 import subprocess
 import tarfile
-import yaml
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 from mcp.server import (
     AZURE_IDENTITY_ANNOTATIONS,

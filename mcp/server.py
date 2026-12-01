@@ -222,31 +222,58 @@ def inspect_worker_registry_trust_impl(
     if not isinstance(registry, str) or not SAFE_REGISTRY_REGEX.match(registry):
         return {"status": "error", "error": "Invalid registry format."}
 
-    pods = _run_kubectl([
-        "get", "pods", "-n", "debug-system",
-        "-l", "app.kubernetes.io/name=prod-debug-worker-inspector",
-        "--field-selector", f"spec.nodeName={node}",
-        "-o", "jsonpath={.items[0].metadata.name}",
-    ])
+    pods = _run_kubectl(
+        [
+            "get",
+            "pods",
+            "-n",
+            "debug-system",
+            "-l",
+            "app.kubernetes.io/name=prod-debug-worker-inspector",
+            "--field-selector",
+            f"spec.nodeName={node}",
+            "-o",
+            "jsonpath={.items[0].metadata.name}",
+        ]
+    )
     if pods.get("status") != "success" or not pods.get("output", "").strip():
-        return {"status": "failed", "node": node, "registry": registry,
-                "error": pods.get("error", "worker inspector pod not found")}
+        return {
+            "status": "failed",
+            "node": node,
+            "registry": registry,
+            "error": pods.get("error", "worker inspector pod not found"),
+        }
 
     pod = pods["output"].strip()
     logs = _run_kubectl(["logs", pod, "-n", "debug-system", "--tail=20"])
     if logs.get("status") != "success":
-        return {"status": "failed", "node": node, "registry": registry,
-                "pod": pod, "error": logs.get("error", "inspector logs unavailable")}
+        return {
+            "status": "failed",
+            "node": node,
+            "registry": registry,
+            "pod": pod,
+            "error": logs.get("error", "inspector logs unavailable"),
+        }
     for line in reversed(logs.get("output", "").splitlines()):
         try:
             evidence = json.loads(line)
             if evidence.get("registry") == registry:
-                return {"status": "success", "node": node, "pod": pod,
-                        "registry": registry, "evidence": evidence}
+                return {
+                    "status": "success",
+                    "node": node,
+                    "pod": pod,
+                    "registry": registry,
+                    "evidence": evidence,
+                }
         except json.JSONDecodeError:
             continue
-    return {"status": "failed", "node": node, "pod": pod, "registry": registry,
-            "error": "No valid inspector evidence found in recent logs"}
+    return {
+        "status": "failed",
+        "node": node,
+        "pod": pod,
+        "registry": registry,
+        "error": "No valid inspector evidence found in recent logs",
+    }
 
 
 def run_dns_probe_impl(
