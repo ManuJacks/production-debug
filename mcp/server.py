@@ -36,7 +36,9 @@ SAFE_JOB_NAME_REGEX = re.compile(r"^[a-zA-Z0-9._/-]{1,128}$")
 # Kubernetes names: RFC 1123 label (namespace, container) and subdomain (pod)
 K8S_LABEL_REGEX = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 K8S_SUBDOMAIN_REGEX = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
-SAFE_REGISTRY_REGEX = re.compile(r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?:[0-9]{1,5}$")
+SAFE_REGISTRY_REGEX = re.compile(
+    r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?:[0-9]{1,5}$"
+)
 
 # The only kubectl verbs the MCP server may ever invoke. Enforced centrally in
 # _run_kubectl; mutation is additionally denied by the ServiceAccount's RBAC.

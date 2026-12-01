@@ -398,16 +398,19 @@ class TestFailureHandlingAndTimeoutResilience:
         assert run_kubectl.call_args_list[1].args[0][0] == "logs"
 
     def test_worker_inspector_manifest_is_pinned_and_read_only(self):
-        manifest = list(yaml.safe_load_all(
-            Path("k8s/worker-inspector.yaml").read_text()
-        ))
+        manifest = list(
+            yaml.safe_load_all(Path("k8s/worker-inspector.yaml").read_text())
+        )
         daemonset = manifest[2]
         container = daemonset["spec"]["template"]["spec"]["containers"][0]
         assert "@sha256:" in container["image"]
         assert container["securityContext"]["readOnlyRootFilesystem"] is True
         assert container["securityContext"]["allowPrivilegeEscalation"] is False
         assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
-        assert daemonset["spec"]["template"]["spec"]["automountServiceAccountToken"] is False
+        assert (
+            daemonset["spec"]["template"]["spec"]["automountServiceAccountToken"]
+            is False
+        )
         mount = container["volumeMounts"][0]
         assert mount["readOnly"] is True
 
