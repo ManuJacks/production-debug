@@ -27,6 +27,12 @@ SAFE_DOMAIN_REGEX = re.compile(
 SAFE_IFACE_REGEX = re.compile(r"^[a-zA-Z0-9._-]{1,16}$")
 # Incident identifier format
 SAFE_INCIDENT_ID_REGEX = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+# Host format: domain name or IPv4 address
+SAFE_HOST_REGEX = re.compile(
+    r"^(?:(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?|(?:\d{1,3}\.){3}\d{1,3})$"
+)
+# Safe job name format for Jenkins jobs
+SAFE_JOB_NAME_REGEX = re.compile(r"^[a-zA-Z0-9._/-]{1,128}$")
 # Kubernetes names: RFC 1123 label (namespace, container) and subdomain (pod)
 K8S_LABEL_REGEX = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 K8S_SUBDOMAIN_REGEX = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
@@ -415,6 +421,226 @@ def generate_incident_bundle_impl(
         return {"status": "error", "error": str(exc)}
 
 
+def check_tls_handshake_impl(
+    host: str,
+    port: int = 443,
+    ca_cert_path: str | None = None,
+    timeout_sec: int = 10,
+) -> dict[str, Any]:
+    """Inspect certificate chain and verification status against a TLS endpoint."""
+    if not isinstance(host, str) or not SAFE_HOST_REGEX.match(host.strip()):
+        return {
+            "status": "error",
+            "error": "Invalid host format. Must be a valid hostname or IP address.",
+        }
+
+    try:
+        port_num = int(port)
+        if not (1 <= port_num <= 65535):
+            raise ValueError()
+    except (ValueError, TypeError):
+        return {
+            "status": "error",
+            "error": "Invalid port number. Must be between 1 and 65535.",
+        }
+
+    if not shutil.which("openssl"):
+        return {"status": "error", "error": "openssl executable not found in PATH"}
+
+    clean_host = host.strip()
+    cmd = [
+        "openssl",
+        "s_client",
+        "-connect",
+        f"{clean_host}:{port_num}",
+        "-servername",
+        clean_host,
+        "-showcerts",
+    ]
+    if ca_cert_path:
+        if not os.path.isfile(ca_cert_path):
+            return {"status": "error", "error": f"CA file not found: {ca_cert_path}"}
+        cmd += ["-CAfile", ca_cert_path]
+
+    try:
+        proc = subprocess.run(
+            cmd, input="", capture_output=True, text=True, timeout=timeout_sec
+        )
+        combined = proc.stdout + "\n" + proc.stderr
+        verify_match = re.search(r"Verify return code:\s*(\d+)\s*\((.*?)\)", combined)
+        verify_code = verify_match.group(1) if verify_match else None
+        verify_msg = verify_match.group(2) if verify_match else None
+
+        subjects = re.findall(r"s:(.+)|subject=(.+)", combined)
+        cleaned_subjects = [s[0] or s[1] for s in subjects if (s[0] or s[1])]
+        issuers = re.findall(r"i:(.+)|issuer=(.+)", combined)
+        cleaned_issuers = [i[0] or i[1] for i in issuers if (i[0] or i[1])]
+
+        return {
+            "status": "success",
+            "host": clean_host,
+            "port": port_num,
+            "verified": verify_code == "0",
+            "verify_code": verify_code,
+            "verify_message": verify_msg,
+            "chain_subjects": cleaned_subjects,
+            "chain_issuers": cleaned_issuers,
+            "output_summary": redact_text(combined[:4000]),
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "status": "error",
+            "error": f"TLS handshake probe timed out after {timeout_sec}s",
+        }
+    except (subprocess.SubprocessError, OSError) as exc:
+        return {"status": "error", "error": str(exc)}
+
+
+def probe_registry_v2_impl(
+    host: str,
+    port: int = 443,
+    ca_cert_path: str | None = None,
+    timeout_sec: int = 10,
+) -> dict[str, Any]:
+    """Probe an OCI Registry /v2/ endpoint with TLS verification inspection."""
+    if not isinstance(host, str) or not SAFE_HOST_REGEX.match(host.strip()):
+        return {
+            "status": "error",
+            "error": "Invalid host format. Must be a valid hostname or IP address.",
+        }
+
+    try:
+        port_num = int(port)
+        if not (1 <= port_num <= 65535):
+            raise ValueError()
+    except (ValueError, TypeError):
+        return {
+            "status": "error",
+            "error": "Invalid port number. Must be between 1 and 65535.",
+        }
+
+    if not shutil.which("curl"):
+        return {"status": "error", "error": "curl executable not found in PATH"}
+
+    clean_host = host.strip()
+    target_url = f"https://{clean_host}:{port_num}/v2/"
+    cmd = ["curl", "-Iv", "-sS", target_url, "-m", str(timeout_sec)]
+    if ca_cert_path:
+        if not os.path.isfile(ca_cert_path):
+            return {"status": "error", "error": f"CA file not found: {ca_cert_path}"}
+        cmd += ["--cacert", ca_cert_path]
+
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout_sec + 2
+        )
+        combined = proc.stdout + "\n" + proc.stderr
+        tls_error = None
+        if (
+            "SSL certificate problem" in combined
+            or "certificate signed by unknown authority" in combined
+        ):
+            tls_error = "TLS certificate verification failed: certificate signed by unknown authority"
+
+        auth_header = None
+        for line in combined.splitlines():
+            if line.lower().startswith("< www-authenticate:"):
+                auth_header = line.strip()
+
+        return {
+            "status": "success" if proc.returncode == 0 else "failed",
+            "returncode": proc.returncode,
+            "target_url": target_url,
+            "tls_error": tls_error,
+            "www_authenticate": auth_header,
+            "output_summary": redact_text(combined[:4000]),
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "status": "error",
+            "error": f"Registry probe timed out after {timeout_sec}s",
+        }
+    except (subprocess.SubprocessError, OSError) as exc:
+        return {"status": "error", "error": str(exc)}
+
+
+def jenkins_get_job_info_impl(
+    jenkins_url: str = "http://jenkins.kif.io:8080",
+    job_name: str | None = None,
+    build_id: str | int | None = None,
+    timeout_sec: int = 10,
+) -> dict[str, Any]:
+    """Fetch read-only metadata about a Jenkins job or build from the controller."""
+    if not isinstance(jenkins_url, str) or not (
+        jenkins_url.startswith("http://") or jenkins_url.startswith("https://")
+    ):
+        return {
+            "status": "error",
+            "error": "Invalid jenkins_url: must start with http:// or https://",
+        }
+
+    endpoint = jenkins_url.rstrip("/")
+    if job_name:
+        if not isinstance(job_name, str) or not SAFE_JOB_NAME_REGEX.match(
+            job_name.strip()
+        ):
+            return {"status": "error", "error": "Invalid job_name format."}
+        clean_job = job_name.strip()
+        if build_id is not None:
+            endpoint = f"{endpoint}/job/{clean_job}/{build_id}/api/json"
+        else:
+            endpoint = f"{endpoint}/job/{clean_job}/api/json"
+    else:
+        endpoint = f"{endpoint}/api/json"
+
+    if not shutil.which("curl"):
+        return {"status": "error", "error": "curl executable not found in PATH"}
+
+    cmd = ["curl", "-sS", "-m", str(timeout_sec)]
+
+    # Check credentials from file or environment
+    creds_file = os.environ.get(
+        "JENKINS_CREDENTIALS_FILE", "/etc/jenkins-creds/credentials"
+    )
+    user = os.environ.get("JENKINS_USER")
+    token = os.environ.get("JENKINS_TOKEN")
+
+    if os.path.isfile(creds_file):
+        cmd += ["-K", creds_file]
+    elif user and token:
+        cmd += ["-u", f"{user}:{token}"]
+
+    cmd.append(endpoint)
+
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout_sec + 2
+        )
+        if proc.returncode != 0:
+            return {
+                "status": "failed",
+                "returncode": proc.returncode,
+                "error": redact_text(proc.stderr[:1000]),
+            }
+
+        try:
+            data = json.loads(proc.stdout)
+            return {"status": "success", "endpoint": endpoint, "data": data}
+        except json.JSONDecodeError:
+            return {
+                "status": "success",
+                "endpoint": endpoint,
+                "raw_response": redact_text(proc.stdout[:2000]),
+            }
+    except subprocess.TimeoutExpired:
+        return {
+            "status": "error",
+            "error": f"Jenkins API request timed out after {timeout_sec}s",
+        }
+    except (subprocess.SubprocessError, OSError) as exc:
+        return {"status": "error", "error": str(exc)}
+
+
 # Initialize FastMCP if available, otherwise provide mock decorator pattern
 try:
     from fastmcp import FastMCP
@@ -587,6 +813,69 @@ def k8s_get_pod_logs(
     return k8s_get_pod_logs_impl(namespace, pod, container, previous, tail_lines)
 
 
+@_decorator_source.tool(
+    name="check_tls_handshake",
+    description="Inspect certificate chain, validity, and verification status for a TLS endpoint.",
+    annotations={
+        "title": "TLS Handshake Check",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+def check_tls_handshake(
+    host: str,
+    port: int = 443,
+    ca_cert_path: str | None = None,
+    timeout_sec: int = 10,
+) -> dict[str, Any]:
+    """Inspect certificate chain and verification status against a TLS endpoint."""
+    return check_tls_handshake_impl(host, port, ca_cert_path, timeout_sec)
+
+
+@_decorator_source.tool(
+    name="probe_registry_v2",
+    description="Probe an OCI Registry /v2/ endpoint with TLS verification inspection.",
+    annotations={
+        "title": "OCI Registry V2 Probe",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+def probe_registry_v2(
+    host: str,
+    port: int = 443,
+    ca_cert_path: str | None = None,
+    timeout_sec: int = 10,
+) -> dict[str, Any]:
+    """Probe an OCI Registry /v2/ endpoint with TLS verification inspection."""
+    return probe_registry_v2_impl(host, port, ca_cert_path, timeout_sec)
+
+
+@_decorator_source.tool(
+    name="jenkins_get_job_info",
+    description="Fetch read-only metadata about a Jenkins job or build from the controller.",
+    annotations={
+        "title": "Jenkins Job Info",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+def jenkins_get_job_info(
+    jenkins_url: str = "http://jenkins.kif.io:8080",
+    job_name: str | None = None,
+    build_id: str | int | None = None,
+    timeout_sec: int = 10,
+) -> dict[str, Any]:
+    """Fetch read-only metadata about a Jenkins job or build from the controller."""
+    return jenkins_get_job_info_impl(jenkins_url, job_name, build_id, timeout_sec)
+
+
 def main():
     if mcp:
         mcp.run(show_banner=False)
@@ -623,6 +912,12 @@ def main():
                     res = k8s_describe_pod_impl(**params)
                 elif method == "k8s_get_pod_logs":
                     res = k8s_get_pod_logs_impl(**params)
+                elif method == "check_tls_handshake":
+                    res = check_tls_handshake_impl(**params)
+                elif method == "probe_registry_v2":
+                    res = probe_registry_v2_impl(**params)
+                elif method == "jenkins_get_job_info":
+                    res = jenkins_get_job_info_impl(**params)
                 else:
                     res = {"error": f"Unknown method {method}"}
 
