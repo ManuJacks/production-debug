@@ -5,12 +5,16 @@ Exposes sandboxed, read-only SRE diagnostic tools via standard JSON-RPC.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from typing import Any
 
 try:
@@ -33,6 +37,7 @@ SAFE_HOST_REGEX = re.compile(
 )
 # Safe job name format for Jenkins jobs
 SAFE_JOB_NAME_REGEX = re.compile(r"^[a-zA-Z0-9._/-]{1,128}$")
+MAX_JENKINS_RESPONSE_BYTES = 1_000_000
 # Kubernetes names: RFC 1123 label (namespace, container) and subdomain (pod)
 K8S_LABEL_REGEX = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 K8S_SUBDOMAIN_REGEX = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
@@ -631,15 +636,35 @@ def probe_registry_v2_impl(
         return {"status": "error", "error": str(exc)}
 
 
-def _curl_config_quote(value: str) -> str:
-    """Escape a value for a double-quoted curl config (-K) entry."""
-    return (
-        value.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
-    )
+_CURL_USER_LINE = re.compile(
+    r"""^(?:--user|-u|user)\s*[=:]?\s*(?:"((?:[^"\\]|\\.)*)"|(\S+))\s*$"""
+)
+
+
+def _read_jenkins_credentials_file(path: str) -> str | None:
+    """Return the ``user:token`` pair from a curl-style config file, if any.
+
+    Only the ``user`` directive is honoured (``user = "name:token"``,
+    ``--user name:token`` or ``-u name:token``); other lines are ignored.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for raw in handle:
+                match = _CURL_USER_LINE.match(raw.strip())
+                if match:
+                    if match.group(1) is not None:
+                        return re.sub(r"\\(.)", r"\1", match.group(1))
+                    return match.group(2)
+    except OSError:
+        return None
+    return None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so credentials are never replayed to another URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def jenkins_get_job_info_impl(
@@ -648,7 +673,11 @@ def jenkins_get_job_info_impl(
     build_id: str | int | None = None,
     timeout_sec: int = 10,
 ) -> dict[str, Any]:
-    """Fetch read-only metadata about a Jenkins job or build from the controller."""
+    """Fetch read-only metadata about a Jenkins job or build from the controller.
+
+    Uses an HTTP GET from the standard library; no subprocess is started, so
+    credentials only ever travel in the request's Authorization header.
+    """
     if not isinstance(jenkins_url, str) or not (
         jenkins_url.startswith("http://") or jenkins_url.startswith("https://")
     ):
@@ -671,60 +700,62 @@ def jenkins_get_job_info_impl(
     else:
         endpoint = f"{endpoint}/api/json"
 
-    if not shutil.which("curl"):
-        return {"status": "error", "error": "curl executable not found in PATH"}
-
-    cmd = ["curl", "-sS", "-m", str(timeout_sec)]
-
-    # Check credentials from file or environment
+    # Credentials from file or environment; the file wins, as before.
     creds_file = os.environ.get(
         "JENKINS_CREDENTIALS_FILE", "/etc/jenkins-creds/credentials"
     )
-    user = os.environ.get("JENKINS_USER")
-    token = os.environ.get("JENKINS_TOKEN")
-
-    # Credentials never appear in argv (visible to every user via ps):
-    # env-provided ones are handed to curl as a config read from stdin.
-    stdin_config = None
+    user_token = None
     if os.path.isfile(creds_file):
-        cmd += ["-K", creds_file]
-    elif user and token:
-        cmd += ["-K", "-"]
-        stdin_config = f'user = "{_curl_config_quote(f"{user}:{token}")}"\n'
+        user_token = _read_jenkins_credentials_file(creds_file)
+    if user_token is None:
+        user = os.environ.get("JENKINS_USER")
+        token = os.environ.get("JENKINS_TOKEN")
+        if user and token:
+            user_token = f"{user}:{token}"
 
-    cmd.append(endpoint)
+    request = urllib.request.Request(endpoint, method="GET")
+    request.add_header("Accept", "application/json")
+    if user_token:
+        encoded = base64.b64encode(user_token.encode("utf-8")).decode("ascii")
+        request.add_header("Authorization", f"Basic {encoded}")
 
+    opener = urllib.request.build_opener(_NoRedirect)
     try:
-        proc = subprocess.run(
-            cmd,
-            input=stdin_config,
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec + 2,
-        )
-        if proc.returncode != 0:
-            return {
-                "status": "failed",
-                "returncode": proc.returncode,
-                "error": redact_text(proc.stderr[:1000]),
-            }
-
-        try:
-            data = json.loads(proc.stdout)
-            return {"status": "success", "endpoint": endpoint, "data": data}
-        except json.JSONDecodeError:
-            return {
-                "status": "success",
-                "endpoint": endpoint,
-                "raw_response": redact_text(proc.stdout[:2000]),
-            }
-    except subprocess.TimeoutExpired:
+        with opener.open(request, timeout=timeout_sec) as response:
+            body = response.read(MAX_JENKINS_RESPONSE_BYTES).decode(
+                "utf-8", errors="replace"
+            )
+    except urllib.error.HTTPError as exc:
+        detail = exc.read(1000).decode("utf-8", errors="replace")
+        return {
+            "status": "failed",
+            "http_status": exc.code,
+            "error": redact_text(f"HTTP {exc.code} {exc.reason}: {detail}"[:1000]),
+        }
+    except (TimeoutError, socket.timeout):
         return {
             "status": "error",
             "error": f"Jenkins API request timed out after {timeout_sec}s",
         }
-    except (subprocess.SubprocessError, OSError) as exc:
-        return {"status": "error", "error": str(exc)}
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            return {
+                "status": "error",
+                "error": f"Jenkins API request timed out after {timeout_sec}s",
+            }
+        return {"status": "failed", "error": redact_text(str(exc.reason)[:1000])}
+    except (OSError, ValueError) as exc:
+        return {"status": "error", "error": redact_text(str(exc)[:1000])}
+
+    try:
+        data = json.loads(body)
+        return {"status": "success", "endpoint": endpoint, "data": data}
+    except json.JSONDecodeError:
+        return {
+            "status": "success",
+            "endpoint": endpoint,
+            "raw_response": redact_text(body[:2000]),
+        }
 
 
 # Initialize FastMCP if available, otherwise provide mock decorator pattern
@@ -961,12 +992,12 @@ def probe_registry_v2(
 
 @_decorator_source.tool(
     name="jenkins_get_job_info",
-    description="Run curl to fetch Jenkins job or build metadata without issuing a Jenkins mutation.",
+    description="Read-only: fetch Jenkins job or build metadata with an HTTP GET; never issues a Jenkins mutation.",
     annotations={
         "title": "Jenkins Job Info",
-        "readOnlyHint": False,
+        "readOnlyHint": True,
         "destructiveHint": False,
-        "idempotentHint": False,
+        "idempotentHint": True,
         "openWorldHint": True,
     },
 )
