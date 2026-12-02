@@ -631,6 +631,17 @@ def probe_registry_v2_impl(
         return {"status": "error", "error": str(exc)}
 
 
+def _curl_config_quote(value: str) -> str:
+    """Escape a value for a double-quoted curl config (-K) entry."""
+    return (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+
+
 def jenkins_get_job_info_impl(
     jenkins_url: str = "http://jenkins.kif.io:8080",
     job_name: str | None = None,
@@ -672,16 +683,24 @@ def jenkins_get_job_info_impl(
     user = os.environ.get("JENKINS_USER")
     token = os.environ.get("JENKINS_TOKEN")
 
+    # Credentials never appear in argv (visible to every user via ps):
+    # env-provided ones are handed to curl as a config read from stdin.
+    stdin_config = None
     if os.path.isfile(creds_file):
         cmd += ["-K", creds_file]
     elif user and token:
-        cmd += ["-u", f"{user}:{token}"]
+        cmd += ["-K", "-"]
+        stdin_config = f'user = "{_curl_config_quote(f"{user}:{token}")}"\n'
 
     cmd.append(endpoint)
 
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout_sec + 2
+            cmd,
+            input=stdin_config,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec + 2,
         )
         if proc.returncode != 0:
             return {
