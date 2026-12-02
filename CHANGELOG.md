@@ -4,6 +4,12 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+- Added: the MCP server is installable as a Python package with a
+  `production-debug-mcp` command (`pip install` or `uvx` from the Git
+  repository). The repo's `mcp/` directory installs as `production_debug_mcp`,
+  so it cannot shadow the official `mcp` SDK. The README documents running it
+  locally and an example MCP client configuration.
+
 - Security: `jenkins_get_job_info` no longer puts `JENKINS_USER:JENKINS_TOKEN`
   on curl's command line, where any local user could read it with `ps`.
   Environment-provided credentials now reach curl as a config on stdin
