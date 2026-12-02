@@ -4,6 +4,17 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+- Security: `jenkins_get_job_info` now calls Jenkins with a standard-library
+  HTTP GET instead of `curl`, so Jenkins credentials never reach a subprocess
+  and travel only in the request's Authorization header. Redirects are no
+  longer followed, so credentials cannot be replayed to another URL. Non-2xx
+  responses now return `status: failed` with `http_status`. The tool is now
+  annotated read-only and idempotent. `JENKINS_CREDENTIALS_FILE` is still
+  supported; only its `user` directive is read.
+
+- Docs: added `PRIVACY.md`, covering what each MCP tool contacts and how
+  credentials are used.
+
 - Added: the MCP server is installable as a Python package with a
   `production-debug-mcp` command (`pip install` or `uvx` from the Git
   repository). The repo's `mcp/` directory installs as `production_debug_mcp`,

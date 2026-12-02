@@ -10,10 +10,13 @@ Tests:
 from __future__ import annotations
 
 import base64
+import http.server
 import json
 import subprocess
 import tarfile
+import threading
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -24,7 +27,6 @@ from mcp.server import (
     DNS_PROBE_ANNOTATIONS,
     INCIDENT_BUNDLE_ANNOTATIONS,
     NETWORK_TRACE_ANNOTATIONS,
-    _curl_config_quote,
     capture_network_trace_summary,
     capture_network_trace_summary_impl,
     check_azure_workload_identity,
@@ -116,11 +118,18 @@ class TestMCPToolAnnotations:
                     assert isinstance(annotations[key], bool)
 
     def test_external_probe_tools_advertise_process_execution(self):
-        for tool in (check_tls_handshake, probe_registry_v2, jenkins_get_job_info):
+        for tool in (check_tls_handshake, probe_registry_v2):
             annotations = getattr(tool, "_mcp_annotations")
             assert annotations["readOnlyHint"] is False
             assert annotations["destructiveHint"] is False
             assert annotations["idempotentHint"] is False
+
+    def test_jenkins_tool_is_read_only_http_get(self):
+        annotations = getattr(jenkins_get_job_info, "_mcp_annotations")
+        assert annotations["readOnlyHint"] is True
+        assert annotations["destructiveHint"] is False
+        assert annotations["idempotentHint"] is True
+        assert annotations["openWorldHint"] is True
 
 
 class TestInputSanitizationAndInjectionSafety:
@@ -474,43 +483,127 @@ class TestFailureHandlingAndTimeoutResilience:
             assert res["tls_error"] is not None
             assert "unknown authority" in res["tls_error"]
 
-    def test_jenkins_get_job_info_endpoint_resolution(self):
-        calls = []
-        inputs = []
-
-        def fake_run(cmd, **kwargs):
-            calls.append(cmd)
-            inputs.append(kwargs.get("input"))
-            return subprocess.CompletedProcess(
-                cmd,
-                0,
-                stdout=json.dumps({"name": "smoke-test", "builds": []}),
-                stderr="",
-            )
-
+    def test_jenkins_get_job_info_sends_basic_auth_without_subprocess(
+        self, jenkins_server
+    ):
+        url, seen = jenkins_server
         with (
-            patch("shutil.which", return_value="/usr/bin/curl"),
-            patch("subprocess.run", side_effect=fake_run),
+            patch("subprocess.run") as run,
             patch.dict(
-                "os.environ", {"JENKINS_USER": "admin", "JENKINS_TOKEN": "token123"}
+                "os.environ",
+                {
+                    "JENKINS_CREDENTIALS_FILE": "/nonexistent",
+                    "JENKINS_USER": "admin",
+                    "JENKINS_TOKEN": 'tok"en\\123',
+                },
             ),
         ):
             res = jenkins_get_job_info_impl(
-                jenkins_url="http://jenkins.kif.io:8080",
-                job_name="platform-registry-smoke-test",
-                build_id=26,
+                jenkins_url=url, job_name="platform-registry-smoke-test", build_id=26
             )
-            assert res["status"] == "success"
-            assert (
-                "http://jenkins.kif.io:8080/job/platform-registry-smoke-test/26/api/json"
-                in calls[0]
-            )
-            # Secrets must never be in argv; they go to curl's config on stdin.
-            assert "-u" not in calls[0]
-            assert not any("token123" in arg for arg in calls[0])
-            assert calls[0][calls[0].index("-K") + 1] == "-"
-            assert inputs[0] == 'user = "admin:token123"\n'
-            assert res["data"]["name"] == "smoke-test"
+        run.assert_not_called()
+        assert res["status"] == "success"
+        assert res["endpoint"] == f"{url}/job/platform-registry-smoke-test/26/api/json"
+        assert res["data"]["name"] == "smoke-test"
+        assert seen[0]["path"] == "/job/platform-registry-smoke-test/26/api/json"
+        expected = base64.b64encode(b'admin:tok"en\\123').decode()
+        assert seen[0]["authorization"] == f"Basic {expected}"
 
-    def test_curl_config_quote_escapes_special_chars(self):
-        assert _curl_config_quote('a"b\\c\nd') == 'a\\"b\\\\c\\nd'
+    def test_jenkins_get_job_info_reads_credentials_file(
+        self, jenkins_server, tmp_path
+    ):
+        url, seen = jenkins_server
+        creds = tmp_path / "credentials"
+        creds.write_text('# comment\nuser = "filed:s3cr\\"et"\n')
+        with patch.dict(
+            "os.environ",
+            {"JENKINS_CREDENTIALS_FILE": str(creds), "JENKINS_TOKEN": "ignored"},
+        ):
+            res = jenkins_get_job_info_impl(jenkins_url=url)
+        assert res["status"] == "success"
+        assert seen[0]["path"] == "/api/json"
+        expected = base64.b64encode(b'filed:s3cr"et').decode()
+        assert seen[0]["authorization"] == f"Basic {expected}"
+
+    def test_jenkins_get_job_info_without_credentials_sends_no_auth(
+        self, jenkins_server
+    ):
+        url, seen = jenkins_server
+        with patch.dict(
+            "os.environ", {"JENKINS_CREDENTIALS_FILE": "/nonexistent"}, clear=True
+        ):
+            res = jenkins_get_job_info_impl(jenkins_url=url)
+        assert res["status"] == "success"
+        assert seen[0]["authorization"] is None
+
+    def test_jenkins_get_job_info_does_not_follow_redirects(self, jenkins_server):
+        url, seen = jenkins_server
+        with patch.dict(
+            "os.environ",
+            {
+                "JENKINS_CREDENTIALS_FILE": "/nonexistent",
+                "JENKINS_USER": "admin",
+                "JENKINS_TOKEN": "token123",
+            },
+        ):
+            res = jenkins_get_job_info_impl(jenkins_url=url, job_name="redirect-me")
+        assert res["status"] == "failed"
+        assert res["http_status"] == 302
+        assert [r["path"] for r in seen] == ["/job/redirect-me/api/json"]
+
+    def test_jenkins_get_job_info_reports_http_errors(self, jenkins_server):
+        url, _ = jenkins_server
+        with patch.dict(
+            "os.environ", {"JENKINS_CREDENTIALS_FILE": "/nonexistent"}, clear=True
+        ):
+            res = jenkins_get_job_info_impl(jenkins_url=url, job_name="missing")
+        assert res["status"] == "failed"
+        assert res["http_status"] == 404
+
+    def test_jenkins_get_job_info_connection_refused(self):
+        with patch.dict(
+            "os.environ", {"JENKINS_CREDENTIALS_FILE": "/nonexistent"}, clear=True
+        ):
+            res = jenkins_get_job_info_impl(
+                jenkins_url="http://127.0.0.1:1", timeout_sec=2
+            )
+        assert res["status"] == "failed"
+        assert "error" in res
+
+
+@pytest.fixture
+def jenkins_server():
+    """A local HTTP server standing in for a Jenkins controller."""
+    seen: list[dict[str, Any]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(
+                {"path": self.path, "authorization": self.headers.get("Authorization")}
+            )
+            if self.path.startswith("/job/redirect-me/"):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:1/elsewhere")
+                self.end_headers()
+                return
+            if self.path.startswith("/job/missing/"):
+                self.send_error(404, "Not Found")
+                return
+            body = json.dumps({"name": "smoke-test", "builds": []}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}", seen
+    finally:
+        server.shutdown()
+        server.server_close()

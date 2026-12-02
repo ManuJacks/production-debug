@@ -750,6 +750,7 @@ This project is an evolving engineering reference and diagnostic toolkit. Its cu
 - [Tooling Outcome Template](docs/procedures/TOOLING_OUTCOME_TEMPLATE.md)
 - [Release Policy](docs/RELEASE_POLICY.md)
 - [Architecture Decision Records](docs/adr/)
+- [Privacy Policy](PRIVACY.md)
 
 ## License
 
