@@ -4,6 +4,12 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+- Added: the MCP server is installable as a Python package with a
+  `production-debug-mcp` command (`pip install` or `uvx` from the Git
+  repository). The repo's `mcp/` directory installs as `production_debug_mcp`,
+  so it cannot shadow the official `mcp` SDK. The README documents running it
+  locally and an example MCP client configuration.
+
 - Fixed: MCP tools that launch `openssl` or `curl` subprocesses now advertise
   process execution accurately instead of claiming read-only behavior. Their
   handlers remain non-destructive and the annotation contract is covered by

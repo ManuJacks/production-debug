@@ -1,3 +1,31 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "production-debug"
+version = "0.1.0"
+description = "Read-only Kubernetes and Linux incident diagnostics, with an MCP server for AI-assisted debugging."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+# Matches mcp/requirements.txt, which the container image installs.
+dependencies = ["fastmcp==4.2.4"]
+
+[project.urls]
+Repository = "https://github.com/ManuJacks/production-debug"
+
+[project.scripts]
+production-debug-mcp = "production_debug_mcp.server:main"
+
+[tool.setuptools]
+# The repo's mcp/ directory is installed as production_debug_mcp so it can
+# never shadow the official `mcp` SDK package that fastmcp depends on.
+packages = ["production_debug", "production_debug_mcp"]
+
+[tool.setuptools.package-dir]
+production_debug_mcp = "mcp"
+
 [tool.ruff.lint]
 # E/F: standard pycodestyle + pyflakes errors
 # I: import sorting

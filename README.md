@@ -530,6 +530,39 @@ For hosts without Docker or Podman:
 ./vm/install-vm-standalone.sh --prefix /opt/production-debug
 ```
 
+### Run the MCP server locally
+
+The MCP server also runs outside the diagnostic pod, for trying it out or connecting it to a local MCP client. It speaks MCP over stdio and needs no environment variables to start. Each tool reports a clear error when what it needs is missing, such as `kubectl` or cluster access.
+
+Install it into a virtual environment (Python 3.12 or later):
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install git+https://github.com/ManuJacks/production-debug.git
+.venv/bin/production-debug-mcp
+```
+
+Or run it without installing, using [uv](https://docs.astral.sh/uv/):
+
+```bash
+uvx --from git+https://github.com/ManuJacks/production-debug.git production-debug-mcp
+```
+
+To add it to an MCP client, for example Claude Desktop or Claude Code (`.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "production-debug": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/ManuJacks/production-debug.git", "production-debug-mcp"]
+    }
+  }
+}
+```
+
+The Kubernetes tools use the current kubeconfig context, or the one named in `PRODUCTION_DEBUG_KUBE_CONTEXT`; point them at a context with read-only access. The optional `JENKINS_USER`/`JENKINS_TOKEN` (or `JENKINS_CREDENTIALS_FILE`) and Azure Workload Identity variables enable the Jenkins and Azure tools; leave them unset if you don't use those tools.
+
 ### Local practice environments
 
 Minikube:
