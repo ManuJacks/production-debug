@@ -4,6 +4,11 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+- Security: `jenkins_get_job_info` no longer puts `JENKINS_USER:JENKINS_TOKEN`
+  on curl's command line, where any local user could read it with `ps`.
+  Environment-provided credentials now reach curl as a config on stdin
+  (`-K -`). The `JENKINS_CREDENTIALS_FILE` path is unchanged.
+
 - Fixed: MCP tools that launch `openssl` or `curl` subprocesses now advertise
   process execution accurately instead of claiming read-only behavior. Their
   handlers remain non-destructive and the annotation contract is covered by
