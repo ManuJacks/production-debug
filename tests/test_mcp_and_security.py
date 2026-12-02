@@ -24,6 +24,7 @@ from mcp.server import (
     DNS_PROBE_ANNOTATIONS,
     INCIDENT_BUNDLE_ANNOTATIONS,
     NETWORK_TRACE_ANNOTATIONS,
+    _curl_config_quote,
     capture_network_trace_summary,
     capture_network_trace_summary_impl,
     check_azure_workload_identity,
@@ -475,9 +476,11 @@ class TestFailureHandlingAndTimeoutResilience:
 
     def test_jenkins_get_job_info_endpoint_resolution(self):
         calls = []
+        inputs = []
 
         def fake_run(cmd, **kwargs):
             calls.append(cmd)
+            inputs.append(kwargs.get("input"))
             return subprocess.CompletedProcess(
                 cmd,
                 0,
@@ -502,6 +505,12 @@ class TestFailureHandlingAndTimeoutResilience:
                 "http://jenkins.kif.io:8080/job/platform-registry-smoke-test/26/api/json"
                 in calls[0]
             )
-            assert "-u" in calls[0]
-            assert "admin:token123" in calls[0]
+            # Secrets must never be in argv; they go to curl's config on stdin.
+            assert "-u" not in calls[0]
+            assert not any("token123" in arg for arg in calls[0])
+            assert calls[0][calls[0].index("-K") + 1] == "-"
+            assert inputs[0] == 'user = "admin:token123"\n'
             assert res["data"]["name"] == "smoke-test"
+
+    def test_curl_config_quote_escapes_special_chars(self):
+        assert _curl_config_quote('a"b\\c\nd') == 'a\\"b\\\\c\\nd'
