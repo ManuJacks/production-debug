@@ -13,7 +13,9 @@ requires-python = ">=3.12"
 dependencies = ["fastmcp==4.2.4"]
 
 [project.urls]
+Homepage = "https://github.com/ManuJacks/production-debug"
 Repository = "https://github.com/ManuJacks/production-debug"
+Issues = "https://github.com/ManuJacks/production-debug/issues"
 
 [project.scripts]
 production-debug-mcp = "production_debug_mcp.server:main"
