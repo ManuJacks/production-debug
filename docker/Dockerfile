@@ -182,7 +182,8 @@ LABEL org.opencontainers.image.title="production-debug" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.vendor="ManuJacks" \
       org.opencontainers.image.authors="ManuJacks" \
-      maintainer="ManuJacks <https://github.com/ManuJacks/production-debug>"
+      maintainer="ManuJacks <https://github.com/ManuJacks/production-debug>" \
+      io.modelcontextprotocol.server.name="io.github.manujacks/production-debug"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \

@@ -548,6 +548,15 @@ Or run it without installing, using [uv](https://docs.astral.sh/uv/):
 uvx --from git+https://github.com/ManuJacks/production-debug.git production-debug-mcp
 ```
 
+Or run it in Docker. The `Dockerfile` at the repository root builds a small image that runs only the MCP server; the published toolkit image runs the same server when given the `mcp` argument:
+
+```bash
+docker build -t production-debug-mcp . && docker run -i --rm production-debug-mcp
+docker run -i --rm ghcr.io/manujacks/production-debug:latest mcp
+```
+
+`server.json` describes the server for MCP registries in the [official format](https://github.com/modelcontextprotocol/registry).
+
 To add it to an MCP client, for example Claude Desktop or Claude Code (`.mcp.json`):
 
 ```json

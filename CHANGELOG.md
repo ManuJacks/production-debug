@@ -4,6 +4,13 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+- Added: a root `Dockerfile` that builds a small image running only the MCP
+  server over stdio, and a `server.json` in the official MCP Registry format
+  (published OCI image, `mcp` argument, optional Jenkins variables, M8ven
+  listing link). Both images carry the `io.modelcontextprotocol.server.name`
+  label, and a test keeps `server.json`, `pyproject.toml` and the Dockerfiles
+  consistent.
+
 - Security: `jenkins_get_job_info` now calls Jenkins with a standard-library
   HTTP GET instead of `curl`, so Jenkins credentials never reach a subprocess
   and travel only in the request's Authorization header. Redirects are no
