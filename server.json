@@ -1,0 +1,44 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.manujacks/production-debug",
+  "title": "production-debug",
+  "description": "Read-only Kubernetes and Linux incident diagnostics: pods, events, logs, DNS, TLS, registries",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/ManuJacks/production-debug",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/ManuJacks/production-debug#run-the-mcp-server-locally",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/manujacks/production-debug:latest",
+      "transport": { "type": "stdio" },
+      "packageArguments": [
+        { "type": "positional", "value": "mcp" }
+      ],
+      "environmentVariables": [
+        {
+          "name": "JENKINS_USER",
+          "description": "Jenkins user for jenkins_get_job_info (optional)",
+          "isRequired": false
+        },
+        {
+          "name": "JENKINS_TOKEN",
+          "description": "Jenkins API token for jenkins_get_job_info (optional)",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "ai.m8ven": {
+        "listing": "https://m8ven.ai/mcp/manujacks/production-debug",
+        "badge": "https://m8ven.ai/badge/mcp/manujacks/production-debug",
+        "verifiedAt": "2026-12-02"
+      }
+    }
+  }
+}
