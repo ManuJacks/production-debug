@@ -49,6 +49,9 @@ SAFE_REGISTRY_REGEX = re.compile(
 # _run_kubectl; mutation is additionally denied by the ServiceAccount's RBAC.
 KUBECTL_READ_ONLY_VERBS = frozenset({"get", "describe", "logs"})
 KUBECTL_TIMEOUT_SEC = 20
+# The worker inspector runs alone in this namespace (k8s/worker-inspector.yaml),
+# where the diagnostic identity has a standing read-only grant (ADR 009).
+INSPECTOR_NAMESPACE = "debug-inspector"
 MAX_TOOL_OUTPUT_CHARS = 64_000
 
 # Tool annotation definitions adhering to MCP spec requirements:
@@ -234,7 +237,7 @@ def inspect_worker_registry_trust_impl(
             "get",
             "pods",
             "-n",
-            "debug-system",
+            INSPECTOR_NAMESPACE,
             "-l",
             "app.kubernetes.io/name=prod-debug-worker-inspector",
             "--field-selector",
@@ -252,7 +255,7 @@ def inspect_worker_registry_trust_impl(
         }
 
     pod = pods["output"].strip()
-    logs = _run_kubectl(["logs", pod, "-n", "debug-system", "--tail=20"])
+    logs = _run_kubectl(["logs", pod, "-n", INSPECTOR_NAMESPACE, "--tail=20"])
     if logs.get("status") != "success":
         return {
             "status": "failed",

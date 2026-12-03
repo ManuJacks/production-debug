@@ -19,7 +19,7 @@ Each tool runs when your MCP client calls it, and only then. Depending on the to
 | `check_tls_handshake`, `probe_registry_v2` | The host and port you give the tool |
 | `jenkins_get_job_info` | The Jenkins URL you give the tool |
 | `check_azure_workload_identity` | The Azure Instance Metadata Service (`169.254.169.254`) and `login.microsoftonline.com` |
-| `inspect_worker_registry_trust` | The Kubernetes API server, to read the worker inspector's pods and logs in `debug-system` |
+| `inspect_worker_registry_trust` | The Kubernetes API server, to read the worker inspector's pods and logs in `debug-inspector` |
 | `capture_network_trace_summary` | No remote host: it observes local traffic for a bounded time |
 | `generate_incident_bundle` | No remote host: it writes an archive to a local directory |
 

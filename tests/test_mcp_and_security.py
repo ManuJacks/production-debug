@@ -416,12 +416,15 @@ class TestFailureHandlingAndTimeoutResilience:
         assert res["evidence"]["ca_reference_present"] is True
         assert run_kubectl.call_args_list[0].args[0][0:2] == ["get", "pods"]
         assert run_kubectl.call_args_list[1].args[0][0] == "logs"
+        for call in run_kubectl.call_args_list:
+            args = call.args[0]
+            assert args[args.index("-n") + 1] == "debug-inspector"
 
     def test_worker_inspector_manifest_is_pinned_and_read_only(self):
         manifest = list(
             yaml.safe_load_all(Path("k8s/worker-inspector.yaml").read_text())
         )
-        daemonset = manifest[2]
+        (daemonset,) = [d for d in manifest if d["kind"] == "DaemonSet"]
         container = daemonset["spec"]["template"]["spec"]["containers"][0]
         assert "@sha256:" in container["image"]
         assert container["securityContext"]["readOnlyRootFilesystem"] is True
@@ -433,6 +436,60 @@ class TestFailureHandlingAndTimeoutResilience:
         )
         mount = container["volumeMounts"][0]
         assert mount["readOnly"] is True
+
+    def test_worker_inspector_has_its_own_namespace_and_narrow_grant(self):
+        manifest = list(
+            yaml.safe_load_all(Path("k8s/worker-inspector.yaml").read_text())
+        )
+        namespaced = [d for d in manifest if d["kind"] != "Namespace"]
+        assert {d["metadata"]["namespace"] for d in namespaced} == {"debug-inspector"}
+        (reader,) = [
+            d
+            for d in manifest
+            if d["kind"] == "Role"
+            and d["metadata"]["name"] == "prod-debug-inspector-reader"
+        ]
+        assert reader["rules"] == [
+            {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list"]},
+            {"apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"]},
+        ]
+        (binding,) = [d for d in manifest if d["kind"] == "RoleBinding"]
+        assert binding["roleRef"] == {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "Role",
+            "name": "prod-debug-inspector-reader",
+        }
+        assert binding["subjects"] == [
+            {
+                "kind": "ServiceAccount",
+                "name": "prod-debug-sa",
+                "namespace": "debug-system",
+            }
+        ]
+        # Only the inspector runs here, so pods/log reaches nothing else.
+        workload_kinds = {
+            "DaemonSet",
+            "Deployment",
+            "Pod",
+            "StatefulSet",
+            "Job",
+            "CronJob",
+        }
+        workloads = [d for d in manifest if d["kind"] in workload_kinds]
+        assert [w["metadata"]["name"] for w in workloads] == [
+            "prod-debug-worker-inspector"
+        ]
+        (netpol,) = [d for d in manifest if d["kind"] == "NetworkPolicy"]
+        assert netpol["spec"] == {
+            "podSelector": {},
+            "policyTypes": ["Ingress", "Egress"],
+        }
+
+    def test_worker_inspector_copies_are_identical(self):
+        assert (
+            Path("k8s/worker-inspector.yaml").read_text()
+            == Path("gitops/base/worker-inspector.yaml").read_text()
+        )
 
     def test_check_tls_handshake_success_and_failure_parsing(self):
         fake_output = (

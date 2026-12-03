@@ -6,7 +6,9 @@ Read it once from top to bottom. Use the [drills](#8-rehearsal-drills) to
 rehearse until you can rebuild the policy without looking.
 
 Security context: [ADR-SEC-001](ADR-SEC-001-diagnostic-access-model.md),
-section 3.4.
+sections 3.4 to 3.6. Break-glass, the lab gate policy and the inspector
+exception: [ADR 009](../adr/009-any-namespace-on-demand-and-lab-breakglass.md)
+and [Rules 6 and 7](#rules-6-and-7-and-the-gate-break-glass-adr-009) below.
 
 ---
 
@@ -148,7 +150,7 @@ Points worth knowing:
 - **`namespaceObject` is null for ClusterRoleBindings.** That's why Rule 1
   only applies when `isRoleBinding`.
 
-### The five rules
+### Rules 1 to 5
 
 CEL has no `if`. "If A then B" is written `!A || B`. Read each rule as
 "if this binding is X, then it must satisfy Y".
@@ -156,8 +158,8 @@ CEL has no `if`. "If A then B" is written `!A || B`. Read each rule as
 | Rule | Expression | Read as |
 |---|---|---|
 | 1 | `!isRoleBinding \|\| !refsDebugRole \|\| (not a system namespace && nsApproved)` | If it is a RoleBinding to a debug role, the namespace must be approved and not a system namespace |
-| 2 | `isRoleBinding \|\| !refsDebugRole \|\| roleRef.name == 'prod-debug-cluster-reader'` | If it is a ClusterRoleBinding to a debug role, it must be Layer 1 |
-| 3 | `!bindsDebugIdentity \|\| refsDebugRole` | If it names the debug identity, it must reference a debug role |
+| 2 | `isRoleBinding \|\| !refsDebugRole \|\| roleRef.name in ['prod-debug-cluster-reader', breakglassRole]` | If it is a ClusterRoleBinding to a debug role, it must be Layer 1 or break-glass (whose shape Rule 6 checks) |
+| 3 | `!bindsDebugIdentity \|\| refsDebugRole \|\| isInspectorGrant` | If it names the debug identity, it must reference a debug role, or be the worker-inspector grant (Role `prod-debug-inspector-reader` in `debug-inspector`) |
 | 4 | `!isRoleBinding \|\| !refsDebugRole \|\| operation != CREATE \|\| (expiresAt is RFC 3339 UTC && creation < expiresAt <= creation + 24h10m)` | If it is a new grant, it must say when it expires, at most a day ahead |
 | 5 | `!isRoleBinding \|\| !refsDebugRole \|\| operation != UPDATE \|\| expiresAt == oldExpiresAt` | If it is an existing grant, its expiry cannot change |
 
@@ -181,15 +183,47 @@ audited event. The `prod-debug-grant-reaper` CronJob (`k8s/grant-reaper.yaml`)
 deletes grants every 5 minutes once their time has passed. Admission only
 gates writes, so something has to remove them.
 
+### Rules 6 and 7, and the gate: break-glass (ADR 009)
+
+| Rule | Expression (shortened) | Read as |
+|---|---|---|
+| 6 | `!refsBreakglass \|\| operation != CREATE \|\| (ClusterRoleBinding named prod-debug-breakglass && only subject is prod-debug-sa && ticket != '' && approvedBy != '' && approvedBy != request.userInfo.username && creation < expiresAt <= creation + 1h10m)` | A new break-glass grant has exactly one shape |
+| 7 | `operation != UPDATE \|\| !(refsBreakglass \|\| oldRefsBreakglass)` | A break-glass grant is never changed, only revoked and made again |
+
+**`request.userInfo.username`** is the authenticated user making the request.
+Rule 6 compares it with the `production-debug/approved-by` annotation, so the
+person creating the binding cannot name themselves as approver. It compares
+names only. It cannot prove that a second person agreed (ADR-SEC-001
+section 7, item 8).
+
+**The gate is a second policy with a parameter.**
+`production-debug-breakglass-gate` declares `paramKind: ConfigMap`, and its
+binding points at `debug-system/production-debug-breakglass` with
+`parameterNotFoundAction: Deny`. The lab overlay (`gitops/clusters/lab/`)
+ships that ConfigMap with `enabled: "true"`; production does not. So the same
+policy files are applied everywhere, and only the lab can break glass.
+
+Two details make this safe:
+
+- **The gate matches by `resourceNames: ["prod-debug-breakglass"]`.** With
+  `parameterNotFoundAction: Deny`, a missing parameter denies requests the
+  policy matches, so narrowing must happen in `matchConstraints`, not in an
+  expression. A gate that matched all ClusterRoleBindings would block every
+  ClusterRoleBinding write in production. Matching one name keeps the blast radius to one object.
+  `test-access-guard.sh` cases 25 and 26 prove that other ClusterRoleBindings
+  still work without the switch.
+- **Rule 6 forces that name.** A break-glass binding under any other name is
+  denied by the access guard, so it cannot slip past the gate.
+
 ## 5. Behaviour you must know (and will be asked about)
 
 1. **It only checks new requests.** A binding created before the label was
    removed *keeps working*. Admission is a gate on writes, not a scanner.
-   `test-access-guard.sh` case 25 proves this. When you withdraw approval,
+   `test-access-guard.sh` case 43 proves this. When you withdraw approval,
    also revoke the bindings.
 2. **UPDATE is checked too.** Even a harmless label change on a binding that
-   no longer complies is denied (case 26).
-3. **DELETE is never matched.** Revoking always works (cases 23 and 27). The
+   no longer complies is denied (case 44).
+3. **DELETE is never matched.** Revoking always works (cases 23, 37 and 45). The
    grant reaper depends on this too. Matching
    DELETE could lock you out of cleaning up.
 4. **It takes effect after a few seconds.** The API server loads and compiles
@@ -231,24 +265,26 @@ gates writes, so something has to remove them.
 
 ## 6. Testing it
 
-### Automated: 27 live cases
+### Automated: 45 live cases
 
 ```bash
-kubectl apply -k k8s/                                   # or: -f k8s/rbac.yaml -f k8s/admission-policy.yaml
+kubectl apply -k gitops/clusters/lab   # or: -f k8s/rbac.yaml -f k8s/admission-policy.yaml
 scripts/test-access-guard.sh "$(kubectl config current-context)"
 ```
 
 The script creates two temporary namespaces, sends every case with
-`--dry-run=server`, prints `ok`/`FAIL` per case, and cleans up. CI runs it on
+`--dry-run=server`, prints `ok`/`FAIL` per case, and cleans up. To test the
+gate in both states it removes and re-creates the lab switch ConfigMap, and
+restores it on exit. CI runs it on
 kind for every pull request. Expected output:
 
 ```
 Rule 1: production-debug roles only in labelled namespaces
  ok    1 allow reader into labelled namespace
  ...
- ok   27 allow deleting it is never blocked
+ ok   45 allow deleting it is never blocked
 
-all 27 cases matched
+all 45 cases matched
 ```
 
 ### By hand
@@ -375,6 +411,8 @@ kubectl get validatingadmissionpolicy,validatingadmissionpolicybinding
 kubectl get validatingadmissionpolicy production-debug-access-guard -o jsonpath='{.status}'
 kubectl explain validatingadmissionpolicy.spec.validations
 kubectl get ns -l production-debug/diagnosable=true          # approved namespaces
+kubectl -n debug-system get configmap production-debug-breakglass   # lab switch (lab only)
+kubectl get clusterrolebinding prod-debug-breakglass         # is break-glass active?
 # Platform approval: "diagnosable: true" in the tenant's request in
 # kubernetes-in-finance, merged; Flux applies the label. A hand-set label on a
 # Flux-managed namespace is reverted within 5 minutes.

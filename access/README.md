@@ -12,6 +12,16 @@ Format:
   for. The script refuses to grant if the current context differs, so a lab
   allowlist cannot be used against production.
 - One namespace per line. `#` starts a comment.
+- `*` (lab only): any namespace. The platform label below is then the only
+  per-namespace approval. System namespaces are still refused.
+- `breakglass=enabled` (lab only): allows
+  `grant-incident-access.sh --env <env> breakglass`, a one-hour, cluster-wide,
+  approved metadata grant that includes `kube-system`. The API server also
+  needs the lab switch ConfigMap from `gitops/clusters/lab/`.
+
+Never put `*` or `breakglass=` in `production.namespaces`; a test fails if
+either appears there. See
+[ADR 009](../docs/adr/009-any-namespace-on-demand-and-lab-breakglass.md).
 
 Being listed grants nothing by itself. Access exists only between
 `grant` and `revoke` for one incident. Logs need an explicit `--logs`.

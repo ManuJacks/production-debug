@@ -4,6 +4,43 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+- Security: diagnostic access can now reach any namespace when an incident
+  needs it, without standing access ([ADR 009](docs/adr/009-any-namespace-on-demand-and-lab-breakglass.md)).
+  `grant-incident-access.sh` `grant`, `revoke` and `check` take several
+  namespaces; every namespace is checked before anything is bound. The lab
+  allowlist uses `*` (any namespace the platform labelled
+  `production-debug/diagnosable=true`); production stays an explicit, empty
+  list. **Lab only:** new `breakglass` / `breakglass-check` /
+  `breakglass-revoke` actions bind `prod-debug-breakglass-reader` (workload
+  metadata, no logs, Secrets or ConfigMaps) cluster-wide, `kube-system`
+  included, for at most 1 hour, with `--ticket` and an `--approved-by` other
+  than the requester. The admission guard gains Rule 6 (break-glass shape,
+  approver differs from the requesting user, ≤1 h) and Rule 7 (break-glass
+  cannot be updated), and a second policy, `production-debug-breakglass-gate`,
+  refuses break-glass unless the lab switch ConfigMap exists. That ConfigMap
+  and the break-glass role ship only in the new `gitops/clusters/lab/`
+  overlay. The grant reaper also deletes expired break-glass bindings; its
+  ClusterRole can list ClusterRoleBindings and delete only
+  `prod-debug-breakglass`. `scripts/test-access-guard.sh` now has 45 live
+  cases, and `scripts/test-grant-reaper.sh` covers break-glass.
+  **Operator impact:** apply the lab with `kubectl apply -k
+  gitops/clusters/lab`. System namespaces, now including `debug-inspector`,
+  are refused by `grant` with a pointer to break-glass.
+
+- Security: the worker inspector moved from `debug-system` to its own
+  namespace, `debug-inspector`, with a deny-all NetworkPolicy. The diagnostic
+  identity has a standing read-only grant there (Role
+  `prod-debug-inspector-reader`: pods and `pods/log`), allowed as the only
+  exception to admission Rule 3, so `inspect_worker_registry_trust` now works
+  under `prod-debug-sa`. Before, it could not: the admission guard refuses
+  every production-debug grant in `debug-system`. **Operator impact:** after
+  applying, delete the old DaemonSet with `kubectl -n debug-system delete
+  daemonset,serviceaccount,role prod-debug-worker-inspector`.
+
+- Fixed: `gitops/base` referenced `../../k8s/worker-inspector.yaml`, which
+  `kubectl kustomize` refuses (outside the kustomization root). It now carries
+  its own copy, and a test keeps the copies identical.
+
 - Added: a root `Dockerfile` that builds a small image running only the MCP
   server over stdio, and a `server.json` in the official MCP Registry format
   (published OCI image, `mcp` argument, optional Jenkins variables, M8ven

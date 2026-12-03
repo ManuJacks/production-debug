@@ -172,6 +172,43 @@ Settings:
 How it works, how to test it, how to debug it, and rehearsal drills:
 [admission-policy-guide.md](admission-policy-guide.md).
 
+### 3.5 Any namespace on demand, and lab break-glass (ADR 009)
+
+**Lab scope.** `access/lab.namespaces` contains `*`: any namespace the
+platform has labelled `production-debug/diagnosable=true` may be granted,
+several at once (`grant ns1 ns2 ...`, all checked before any is bound). The
+label remains a server-side approval. The production allowlist stays
+explicit, and a test refuses `*` or `breakglass=` there.
+
+**Break-glass, lab only.** `grant-incident-access.sh --env lab breakglass
+--ticket <id> --approved-by <name> [--ttl ≤1h]` binds
+`prod-debug-breakglass-reader` (the same rules as `prod-debug-reader`: no logs,
+Secrets or ConfigMaps) with one ClusterRoleBinding, `prod-debug-breakglass`,
+covering every namespace including `kube-system`.
+
+- **Rule 6** admits it only under that name, only for `prod-debug-sa`, with a
+  ticket, an approver who is not the requesting user, and an expiry at most
+  1 h after creation (plus 10 min).
+- **Rule 7** refuses any update to it.
+- **`production-debug-breakglass-gate`**, a second policy, refuses it unless
+  the ConfigMap `debug-system/production-debug-breakglass` says
+  `enabled: "true"`. That ConfigMap, and the break-glass role, ship only in
+  `gitops/clusters/lab/`. The gate matches only that one binding name, so a
+  missing parameter in production blocks nothing else.
+- The grant reaper deletes the binding once it expires. It may delete only
+  that one ClusterRoleBinding.
+
+### 3.6 Worker inspector evidence (ADR 009)
+
+The worker inspector DaemonSet runs alone in `debug-inspector`.
+`prod-debug-sa` has a standing RoleBinding there to the namespaced Role
+`prod-debug-inspector-reader` (`get`/`list` pods, `get` `pods/log`). It is the
+only exception to Rule 3, and it is valid only in that namespace for that
+Role. For every other production-debug role, `debug-inspector` is a system
+namespace. The grant is standing because it can read nothing but the
+inspector's own fixed output: true/false flags and a CA certificate digest. A
+deny-all NetworkPolicy covers the namespace.
+
 ## 4. Threats and controls
 
 | Threat | Control |
@@ -187,7 +224,11 @@ How it works, how to test it, how to debug it, and rehearsal drills:
 | Someone bypasses the script and binds a debug role by hand or through GitOps | Admission policy Rule 1: unlabelled namespaces denied server-side |
 | Debug identity silently given broader roles (`view`, `edit`, `cluster-admin`) | Admission policy Rule 3, covering the ServiceAccount, User and Group forms |
 | Workload or log layer bound cluster-wide | Admission policy Rule 2 and the manifest contract test |
-| A broken policy expression fails open | `failurePolicy: Fail`; contract test; 17 live cases in CI |
+| A broken policy expression fails open | `failurePolicy: Fail`; contract test; 45 live cases in CI |
+| Break-glass used in production | Allowlist `breakglass=` (script); gate policy with no parameter in production (API server); role ships only in the lab overlay |
+| Break-glass left open or quietly extended | Rule 6 (≤1 h expiry), Rule 7 (no updates), grant reaper |
+| Break-glass self-approved | Rule 6 and the script compare the approver with the requesting username (a record, not proof: section 7, item 8) |
+| Inspector grant used to read other workloads' logs | Inspector alone in `debug-inspector`; Rule 3 exception limited to that Role in that namespace (contract test, live case) |
 
 ## 5. Defect found during verification: `can-i` false assurance
 
@@ -254,6 +295,19 @@ from inside the `production-debug` pod (image `0.2.0`) and by impersonation:
     script and the API server
   - `status.typeChecking` is empty
 
+**ADR 009 changes, verified on kind** (2026-12-03, Kubernetes v1.37.0,
+throwaway cluster; not yet on the HA lab):
+
+| Check | Result |
+|---|---|
+| `scripts/test-access-guard.sh` | 45 of 45 cases matched, including: break-glass denied without the lab switch and with it set to `false`; other ClusterRoleBindings unaffected without the switch; Rule 6 refusals (no ticket, no approver, self-approval, 2 h expiry, other name, other subject, RoleBinding); Rule 7; the inspector exception and its three negative cases |
+| `scripts/test-grant-reaper.sh` | Expired RoleBinding and expired break-glass ClusterRoleBinding reaped; unexpired grant kept; reaper RBAC limited to listing bindings and deleting the named ones |
+| `grant` with one unlabelled namespace among two | Refused, exit 2, nothing bound |
+| `grant team-x team-y --ttl 30m` | Both granted, checks pass, one expiry |
+| `breakglass --approved-by` the requester | Refused by the script |
+| `breakglass --ticket INC-7 --approved-by second-operator --ttl 20m` | Bound; `kube-system` pods listable through the MCP `k8s_list_pods` tool as `prod-debug-sa`; `k8s_get_pod_logs` there Forbidden |
+| MCP `inspect_worker_registry_trust` as `prod-debug-sa` | `status: success` with inspector evidence from `debug-inspector`; `pods/log` in `debug-system` still `no` |
+
 ## 7. Residual risks and follow-ups
 
 1. **Resolved by section 3.4, with remaining limits:**
@@ -296,6 +350,21 @@ from inside the `production-debug` pod (image `0.2.0`) and by impersonation:
    lasts until `revoke` (item 2), and the privileged variant is unchanged.
 7. **Breaking CLI change.** `grant` requires `--env` since this change. The
    v0.2.0 form (`grant <ns>`) is refused.
+8. **Break-glass approval is a record, not proof (ADR 009).** The admission
+   guard and the script check that `approved-by` differs from the requesting
+   username. With one shared admin identity in the lab, anyone holding it can
+   name any approver. Real two-person control needs distinct identities
+   (OIDC). The ticket and approver are kept on the binding and in the API
+   audit log.
+9. **In the lab, the platform label is the only per-namespace approval
+   (ADR 009).** With `*` in the lab allowlist, the second approval no longer
+   limits which namespaces can be granted. Production keeps both approvals.
+10. **The inspector grant is standing (ADR 009).** It is limited to one
+    namespace that runs only the inspector. If anything else is ever
+    deployed into `debug-inspector`, the diagnostic identity can read its
+    logs. A contract test allows only the inspector DaemonSet in
+    `worker-inspector.yaml`. Nothing stops a workload being deployed there
+    from outside this repository.
 
 ## 8. Change history
 
@@ -307,4 +376,5 @@ from inside the `production-debug` pod (image `0.2.0`) and by impersonation:
 | 2026-11-25 | Allowlist, log layer, `can-i` subresource fix, this record | PR #15, ADR 008 |
 | 2026-11-25 | Admission policy `production-debug-access-guard`, platform approval label, live test script, study guide | PR #16; kubernetes-in-finance PR #8 |
 | 2026-11-27 | Debug pod self-expiry (`activeDeadlineSeconds: 3600`) | PR #17 |
-| 2026-11-27 | Grant expiry: `--ttl`, admission Rules 4 and 5, grant reaper CronJob | This PR |
+| 2026-11-27 | Grant expiry: `--ttl`, admission Rules 4 and 5, grant reaper CronJob | PR #18 |
+| 2026-12-03 | Lab `*` allowlist, multi-namespace grants, lab break-glass (Rules 6 and 7, gate policy), worker inspector in `debug-inspector` with a standing read grant; 45 live cases | ADR 009 |

@@ -118,7 +118,7 @@ Every row below is enforced in code and covered by a test or a demo check. Anyth
 - **Redaction is pattern-based.** It catches recognized credential formats (JWTs, private keys, bearer tokens, common key/password assignments). Unrecognized secrets can remain. Review bundles before sharing them.
 - **Logs are evidence and may contain sensitive data.** `pods/log` access is required to diagnose most incidents.
 - **Bundles are verified, not tamper-proof.** The SHA-256 fingerprint detects accidental change; it is not a signature.
-- **Access is layered, allowlisted and temporary.** The general-purpose manifests in `k8s/` and `gitops/` grant no workload access by default. An operator binds workload metadata (`prod-debug-reader`) into one incident namespace, and container logs (`prod-debug-log-reader`) only with an explicit `--logs`. Only namespaces listed in the environment's allowlist (`access/<env>.namespaces`, [ADR 008](docs/adr/008-allowlisted-just-in-time-diagnostic-access.md)) can be granted. Node and namespace objects are the only standing cluster-wide read, so node pressure can be triaged first. The API server enforces the boundary too: the `production-debug-access-guard` ValidatingAdmissionPolicy admits production-debug RoleBindings only in namespaces the platform labelled `production-debug/diagnosable=true`, never binds the workload or log layers cluster-wide, and never lets the identity be bound to any other role ([guide](docs/security/admission-policy-guide.md)). A cluster-admin can still remove the policy.
+- **Access is layered, allowlisted and temporary.** The general-purpose manifests in `k8s/` and `gitops/` grant no workload access by default. An operator binds workload metadata (`prod-debug-reader`) into one incident namespace, and container logs (`prod-debug-log-reader`) only with an explicit `--logs`. Only namespaces listed in the environment's allowlist (`access/<env>.namespaces`, [ADR 008](docs/adr/008-allowlisted-just-in-time-diagnostic-access.md)) can be granted. Node and namespace objects are the only standing cluster-wide read, so node pressure can be triaged first. The API server enforces the boundary too: the `production-debug-access-guard` ValidatingAdmissionPolicy admits production-debug RoleBindings only in namespaces the platform labelled `production-debug/diagnosable=true`, never binds the workload or log layers cluster-wide, and never lets the identity be bound to any other role ([guide](docs/security/admission-policy-guide.md)). A cluster-admin can still remove the policy. In the lab only, any labelled namespace can be granted, several at once, and a one-hour, approved break-glass grant reaches every namespace including `kube-system` (metadata only, no logs) ([ADR 009](docs/adr/009-any-namespace-on-demand-and-lab-breakglass.md)).
 - **The privileged variant (`k8s/debug-pod-privileged.yaml`) is not part of the tested security model.** Its added capabilities are not effective for a non-root user without further configuration, and it has not been validated.
 - **Only the four Kubernetes MCP tools are covered by the read-only guarantee.** `generate_incident_bundle` writes local files and is annotated `readOnlyHint=false`; the DNS, Azure identity and packet-capture tools are outside the demo.
 - **The network trace tool is read-only with respect to system and infrastructure state, but performs active local observation.** It may consume bounded process/CPU resources, create a transient capture socket, and expose packet metadata visible to the diagnostic identity. It captures in non-promiscuous mode (`tcpdump -p`), and does not persist captures, change interface configuration, intentionally transmit packets, or modify Kubernetes/cloud resources. It requires `tcpdump` and suitable capabilities and may fail in the default restricted pod.
@@ -474,11 +474,14 @@ See [docs/EXERCISES.md](docs/EXERCISES.md) for the exercise objectives and expec
 
 ### Kubernetes
 
-Apply the Kustomize deployment:
+Apply the Kustomize deployment for your cluster:
 
 ```bash
-kubectl apply -k gitops/base
+kubectl apply -k gitops/clusters/production   # production: no break-glass
+kubectl apply -k gitops/clusters/lab          # lab: adds break-glass (ADR 009)
 ```
+
+Both include the worker registry-trust inspector, which runs alone in the `debug-inspector` namespace ([docs/WORKER_INSPECTOR.md](docs/WORKER_INSPECTOR.md)).
 
 Attach to the debug pod:
 
@@ -487,15 +490,26 @@ kubectl exec -it -n debug-system \
   pod/production-debug -- /bin/bash
 ```
 
-The pod starts with no access to any workload namespace. Grant read-only access to the incident namespace only, and revoke it when the incident closes (run with operator credentials). The namespace must be listed in `access/<env>.namespaces`, and the current kubeconfig context must match that file's `context=`. Without `--logs`, the MCP log tool and the evidence collector's log steps are Forbidden:
+The pod starts with no access to any workload namespace. Grant read-only access to the incident namespaces only, and revoke it when the incident closes (run with operator credentials). Each namespace must be allowed by `access/<env>.namespaces` (production: listed by name; lab: `*`, any namespace) and labelled `production-debug/diagnosable=true` by the platform, and the current kubeconfig context must match that file's `context=`. Without `--logs`, the MCP log tool and the evidence collector's log steps are Forbidden:
 
 ```bash
 scripts/grant-incident-access.sh --env lab grant app-team-a          # workload metadata only, expires in 4h
 scripts/grant-incident-access.sh --env lab grant app-team-a --logs   # plus container logs
 scripts/grant-incident-access.sh --env lab grant app-team-a --ttl 30m  # 5m to 24h
+scripts/grant-incident-access.sh --env lab grant app-team-a app-team-b # several at once; one refusal grants none
 scripts/grant-incident-access.sh check app-team-a                    # what it can do, and when that expires
-scripts/grant-incident-access.sh revoke app-team-a
+scripts/grant-incident-access.sh revoke app-team-a app-team-b
 ```
+
+System namespaces (`kube-system`, `debug-system`, ...) are never granted this way. When the fault could be anywhere, including `kube-system`, the lab has break-glass: workload metadata in every namespace (never logs, Secrets or ConfigMaps) for at most one hour, with a ticket and an approver other than you:
+
+```bash
+scripts/grant-incident-access.sh --env lab breakglass --ticket INC-123 --approved-by <second operator> --ttl 30m
+scripts/grant-incident-access.sh breakglass-check
+scripts/grant-incident-access.sh breakglass-revoke                   # as soon as the incident is scoped
+```
+
+The API server enforces break-glass too (admission Rules 6 and 7), and refuses it on any cluster without the lab switch ConfigMap from `gitops/clusters/lab/`, so production cannot use it. Once you know which namespace is affected, revoke break-glass and grant that namespace instead.
 
 Every grant expires. The admission guard refuses a grant without an expiry, or one more than 24 hours ahead, and the `prod-debug-grant-reaper` CronJob in `debug-system` removes grants once they expire. To extend access, grant again.
 

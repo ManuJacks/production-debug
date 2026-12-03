@@ -25,7 +25,11 @@ FAKE_KUBECTL = r"""#!/usr/bin/env bash
 echo "$*" >> "$CALLS"
 case "$1 $2" in
   "get rolebindings") [ -n "${FAKE_FAIL:-}" ] && exit 1; cat "$FAKE_LIST" ;;
-  "delete rolebinding") [ "$3" = "${FAKE_DELETE_FAILS:-}" ] && exit 1; exit 0 ;;
+  "get clusterrolebindings")
+    [ -n "${FAKE_CRB_FAIL:-}" ] && exit 1
+    [ -n "${FAKE_CRB_LIST:-}" ] && cat "$FAKE_CRB_LIST"; exit 0 ;;
+  "delete rolebinding"|"delete clusterrolebinding")
+    [ "$3" = "${FAKE_DELETE_FAILS:-}" ] && exit 1; exit 0 ;;
   *) echo "unexpected: $*" >&2; exit 99 ;;
 esac
 """
@@ -44,11 +48,15 @@ def reaper(tmp_path):
     listing, calls = tmp_path / "list", tmp_path / "calls"
     calls.touch()
 
-    def run(rows, *args, **extra):
+    crb_listing = tmp_path / "crb-list"
+
+    def run(rows, *args, cluster_rows=(), **extra):
         listing.write_text("".join("\t".join(r) + "\n" for r in rows))
+        crb_listing.write_text("".join("\t".join(r) + "\n" for r in cluster_rows))
         env = {
             "PATH": f"{bin_dir}:/usr/bin:/bin",
             "FAKE_LIST": str(listing),
+            "FAKE_CRB_LIST": str(crb_listing),
             "CALLS": str(calls),
             **extra,
         }
@@ -143,6 +151,68 @@ def test_failed_delete_fails_the_run_but_continues(reaper):
     assert len(reaper.deletes()) == 2
 
 
+def test_expired_breakglass_is_reaped_and_current_one_kept(reaper):
+    expired = reaper(
+        [],
+        cluster_rows=[
+            (
+                "-",
+                "prod-debug-breakglass",
+                "prod-debug-breakglass-reader",
+                ts(-timedelta(minutes=1)),
+            )
+        ],
+    )
+    assert expired.returncode == 0, expired.stderr
+    assert reaper.deletes() == [
+        "delete clusterrolebinding prod-debug-breakglass --wait=false"
+    ]
+    assert "reaped cluster/prod-debug-breakglass" in expired.stdout
+
+
+def test_current_breakglass_is_kept(reaper):
+    result = reaper(
+        [],
+        cluster_rows=[
+            (
+                "-",
+                "prod-debug-breakglass",
+                "prod-debug-breakglass-reader",
+                ts(timedelta(minutes=30)),
+            )
+        ],
+    )
+    assert result.returncode == 0
+    assert reaper.deletes() == []
+    assert "kept=1 reaped=0" in result.stdout
+
+
+def test_breakglass_role_under_another_name_is_reported_not_deleted(reaper):
+    result = reaper(
+        [],
+        cluster_rows=[("-", "sneaky", "prod-debug-breakglass-reader", "")],
+    )
+    assert result.returncode == 1
+    assert reaper.deletes() == []
+    assert "cluster/sneaky" in result.stderr
+
+
+def test_other_cluster_bindings_are_never_touched(reaper):
+    result = reaper(
+        [],
+        cluster_rows=[
+            ("-", "prod-debug-cluster-reader", "prod-debug-cluster-reader", ""),
+            ("-", "prod-debug-breakglass", "cluster-admin", ""),
+        ],
+    )
+    assert result.returncode == 0
+    assert reaper.deletes() == []
+
+
+def test_failed_cluster_listing_fails_the_run(reaper):
+    assert reaper([], FAKE_CRB_FAIL="1").returncode != 0
+
+
 def test_usage_error(reaper):
     assert reaper([], "--force").returncode == 2
 
@@ -183,6 +253,17 @@ def test_reaper_can_only_list_and_delete_debug_bindings():
             "apiGroups": ["rbac.authorization.k8s.io"],
             "resources": ["rolebindings"],
             "resourceNames": ["prod-debug-reader", "prod-debug-log-reader"],
+            "verbs": ["delete"],
+        },
+        {
+            "apiGroups": ["rbac.authorization.k8s.io"],
+            "resources": ["clusterrolebindings"],
+            "verbs": ["list"],
+        },
+        {
+            "apiGroups": ["rbac.authorization.k8s.io"],
+            "resources": ["clusterrolebindings"],
+            "resourceNames": ["prod-debug-breakglass"],
             "verbs": ["delete"],
         },
     ]

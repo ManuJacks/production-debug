@@ -19,6 +19,14 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "grant-incident-access.sh"
 RBAC_FILES = [ROOT / "k8s" / "rbac.yaml", ROOT / "gitops" / "base" / "rbac.yaml"]
+BREAKGLASS_FILE = ROOT / "gitops" / "clusters" / "lab" / "breakglass.yaml"
+SYSTEM_NAMESPACES = {
+    "kube-system",
+    "kube-public",
+    "kube-node-lease",
+    "debug-system",
+    "debug-inspector",
+}
 READ_VERBS = {"get", "list", "watch"}
 FORBIDDEN_RESOURCES = {
     "secrets",
@@ -93,33 +101,36 @@ def test_no_rolebindings_shipped(rbac_docs):
 # --- allowlists --------------------------------------------------------------
 
 
-def _allowlist(env: str) -> tuple[str, list[str]]:
-    context, names = "", []
+def _allowlist(env: str) -> tuple[str, list[str], str]:
+    context, names, breakglass = "", [], ""
     for line in (ROOT / "access" / f"{env}.namespaces").read_text().splitlines():
         line = line.split("#", 1)[0].strip()
         if line.startswith("context="):
             context = line.removeprefix("context=")
+        elif line.startswith("breakglass="):
+            breakglass = line.removeprefix("breakglass=")
         elif line:
             names.append(line)
-    return context, names
+    return context, names, breakglass
 
 
 @pytest.mark.parametrize("env", ["lab", "production"])
 def test_allowlists_name_a_context_and_no_system_namespaces(env):
-    context, names = _allowlist(env)
+    context, names, _ = _allowlist(env)
     assert context
-    assert not {"kube-system", "kube-public", "kube-node-lease", "debug-system"} & set(
-        names
-    )
+    assert not SYSTEM_NAMESPACES & set(names)
     assert len(names) == len(set(names))
 
 
-def test_lab_allowlist():
-    assert _allowlist("lab") == (LAB_CONTEXT, ["app-team-a", "app-team-b"])
+def test_lab_allowlist_accepts_any_labelled_namespace_and_breakglass():
+    assert _allowlist("lab") == (LAB_CONTEXT, ["*"], "enabled")
 
 
-def test_production_allowlist_starts_empty():
-    assert _allowlist("production")[1] == []
+def test_production_allowlist_starts_empty_without_wildcard_or_breakglass():
+    _, names, breakglass = _allowlist("production")
+    assert names == []
+    assert "*" not in names
+    assert breakglass == ""
 
 
 # --- grant script against a fake kubectl -------------------------------------
@@ -129,7 +140,14 @@ FAKE_KUBECTL = r"""#!/usr/bin/env bash
 echo "$*" >> "$CALLS"
 case "$1 $2" in
   "config current-context") echo "$FAKE_CONTEXT" ;;
-  "get namespace") case "$*" in *go-template*) echo "${FAKE_LABEL-true}" ;; esac ;;
+  "get namespace")
+    case " ${FAKE_MISSING_NS:-} " in *" $3 "*) exit 1 ;; esac
+    case "$*" in *go-template*) echo "${FAKE_LABEL-true}" ;; esac ;;
+  "auth whoami") echo "${FAKE_WHOAMI-kubernetes-admin}" ;;
+  "get clusterrolebinding")
+    grep -qx "$3" "$STATE" 2>/dev/null || exit 1
+    case "$*" in *go-template*) echo "$3 (annotations)" ;; esac ;;
+  "delete clusterrolebinding") sed -i "/^$3\$/d" "$STATE" ;;
   "get rolebinding")
     grep -qx "$3" "$STATE" 2>/dev/null || exit 1
     case "$*" in *go-template*) sed -n 's/^    production-debug\/expires-at: "\(.*\)"$/\1/p' "$STATE.$3" ;; esac ;;
@@ -144,7 +162,7 @@ case "$1 $2" in
     verb="$3"; res="$4"; ans=no
     case " $* " in *" --subresource=log "*) res="$res/log" ;; *" --subresource="*) res="$res/other" ;; esac
     case "$verb $res" in
-      "list pods"|"list events"|"get deployments.apps") grep -qx prod-debug-reader "$STATE" && ans=yes ;;
+      "list pods"|"list events"|"get deployments.apps") grep -qx -e prod-debug-reader -e prod-debug-breakglass "$STATE" && ans=yes ;;
       "get pods/log") grep -qx prod-debug-log-reader "$STATE" && ans=yes ;;
     esac
     echo "$ans" ;;
@@ -163,11 +181,21 @@ def fake(tmp_path):
     state, calls = tmp_path / "state", tmp_path / "calls"
     state.touch()
     calls.touch()
+    # The real allowlists, plus an explicit-list environment like production
+    # but with the lab context, to test the per-namespace allowlist.
+    allow_dir = tmp_path / "access"
+    allow_dir.mkdir()
+    for env_file in (ROOT / "access").glob("*.namespaces"):
+        (allow_dir / env_file.name).write_text(env_file.read_text())
+    (allow_dir / "explicit.namespaces").write_text(
+        f"context={LAB_CONTEXT}\napp-team-a\napp-team-b\n"
+    )
     env = {
         "PATH": f"{bin_dir}:/usr/bin:/bin",
         "STATE": str(state),
         "CALLS": str(calls),
         "FAKE_CONTEXT": LAB_CONTEXT,
+        "PROD_DEBUG_ALLOWLIST_DIR": str(allow_dir),
     }
 
     def run(*args: str, **extra: str) -> subprocess.CompletedProcess:
@@ -220,7 +248,23 @@ def test_env_from_environment_variable(fake):
     ("args", "extra", "message"),
     [
         (["grant", "app-team-a"], {}, "no environment"),
-        (["--env", "lab", "grant", "kif-drill"], {}, "not in the lab allowlist"),
+        (
+            ["--env", "explicit", "grant", "kif-drill"],
+            {},
+            "not in the explicit allowlist",
+        ),
+        (
+            ["--env", "explicit", "grant", "app-team-a", "kif-drill"],
+            {},
+            "not in the explicit allowlist",
+        ),
+        (["--env", "lab", "grant", "debug-inspector"], {}, "system namespace"),
+        (["--env", "lab", "grant", "Bad_Name"], {}, "not a valid namespace"),
+        (
+            ["--env", "lab", "grant", "app-team-a", "gone"],
+            {"FAKE_MISSING_NS": "gone"},
+            "does not exist",
+        ),
         (["--env", "production", "grant", "app-team-a"], {}, "is not"),
         (
             ["--env", "lab", "grant", "app-team-a"],
@@ -259,8 +303,12 @@ def test_usage_errors(fake, args):
     assert fake(*args).returncode == 2
 
 
-def test_script_never_creates_cluster_wide_bindings():
-    assert "clusterrolebinding" not in SCRIPT.read_text()
+def test_script_creates_only_the_breakglass_cluster_wide_binding():
+    text = SCRIPT.read_text()
+    assert text.count("kind: ClusterRoleBinding") == 1
+    # Not overridable from the environment, unlike the namespaced role names.
+    assert 'BREAKGLASS_ROLE="prod-debug-breakglass-reader"' in text
+    assert 'BREAKGLASS_BINDING="prod-debug-breakglass"' in text
 
 
 def test_script_is_executable():
@@ -291,9 +339,15 @@ POLICY_FILES = [
 ]
 
 
-def _policy() -> tuple[dict, dict]:
-    docs = {d["kind"]: d for d in _docs(POLICY_FILES[0])}
-    return docs["ValidatingAdmissionPolicy"], docs["ValidatingAdmissionPolicyBinding"]
+def _policy(name: str = "production-debug-access-guard") -> tuple[dict, dict]:
+    docs = {(d["kind"], d["metadata"]["name"]): d for d in _docs(POLICY_FILES[0])}
+    return (
+        docs[("ValidatingAdmissionPolicy", name)],
+        docs[("ValidatingAdmissionPolicyBinding", name)],
+    )
+
+
+GATE = "production-debug-breakglass-gate"
 
 
 def test_policy_copies_are_identical():
@@ -309,34 +363,100 @@ def test_policy_is_deployed_by_kustomization(base):
     assert "namespace" not in kustomization
 
 
-def test_policy_fails_closed_and_denies():
-    policy, binding = _policy()
+@pytest.mark.parametrize("name", ["production-debug-access-guard", GATE])
+def test_policy_fails_closed_and_denies(name):
+    policy, binding = _policy(name)
     assert policy["spec"]["failurePolicy"] == "Fail"
     assert binding["spec"]["policyName"] == policy["metadata"]["name"]
     assert binding["spec"]["validationActions"] == ["Deny"]
 
 
-def test_policy_never_blocks_deletes():
-    policy, _ = _policy()
+@pytest.mark.parametrize("name", ["production-debug-access-guard", GATE])
+def test_policy_never_blocks_deletes(name):
+    policy, _ = _policy(name)
     for rule in policy["spec"]["matchConstraints"]["resourceRules"]:
         assert rule["operations"] == ["CREATE", "UPDATE"]
-        assert set(rule["resources"]) == {"rolebindings", "clusterrolebindings"}
+        assert set(rule["resources"]) <= {"rolebindings", "clusterrolebindings"}
 
 
 def test_policy_role_names_match_rbac():
     policy, _ = _policy()
     variables = {v["name"]: v["expression"] for v in policy["spec"]["variables"]}
     in_policy = set(yaml.safe_load(variables["debugRoles"]))
-    in_rbac = set(_roles(_docs(RBAC_FILES[0])))
+    in_rbac = set(_roles(_docs(RBAC_FILES[0]))) | set(_roles(_docs(BREAKGLASS_FILE)))
     assert in_policy == in_rbac
 
 
-def test_policy_has_five_rules_with_messages():
+def test_policy_has_seven_rules_with_messages():
     policy, _ = _policy()
     validations = policy["spec"]["validations"]
-    assert len(validations) == 5
+    assert len(validations) == 7
     for v in validations:
-        assert v["messageExpression"] and v["reason"] == "Forbidden"
+        assert v.get("messageExpression") or v.get("message")
+        assert v["reason"] == "Forbidden"
+
+
+def test_policy_refuses_system_namespaces_including_the_inspector():
+    text = yaml.safe_dump(_policy()[0])
+    for ns in SYSTEM_NAMESPACES:
+        assert f"'{ns}'" in text
+
+
+def test_policy_breakglass_shape():
+    policy, _ = _policy()
+    text = yaml.safe_dump(policy, width=10_000)
+    assert "object.metadata.name == 'prod-debug-breakglass'" in text
+    assert "variables.approvedBy != request.userInfo.username" in text
+    assert "duration('1h10m')" in text
+    assert "variables.isInspectorGrant" in text
+
+
+# --- break-glass: lab only (ADR 009) -------------------------------------------
+
+
+def test_breakglass_gate_matches_only_the_breakglass_binding_and_needs_its_param():
+    policy, binding = _policy(GATE)
+    (rule,) = policy["spec"]["matchConstraints"]["resourceRules"]
+    assert rule["resources"] == ["clusterrolebindings"]
+    assert rule["resourceNames"] == ["prod-debug-breakglass"]
+    assert policy["spec"]["paramKind"] == {"apiVersion": "v1", "kind": "ConfigMap"}
+    assert binding["spec"]["paramRef"] == {
+        "name": "production-debug-breakglass",
+        "namespace": "debug-system",
+        "parameterNotFoundAction": "Deny",
+    }
+
+
+def test_breakglass_role_and_switch_ship_only_in_the_lab_overlay():
+    lab = yaml.safe_load((ROOT / "gitops/clusters/lab/kustomization.yaml").read_text())
+    assert lab["resources"] == ["../../base", "breakglass.yaml"]
+    prod = yaml.safe_load(
+        (ROOT / "gitops/clusters/production/kustomization.yaml").read_text()
+    )
+    assert prod["resources"] == ["../../base"]
+    for base in ("k8s", "gitops/base"):
+        for doc_file in (ROOT / base).glob("*.yaml"):
+            for doc in _docs(doc_file):
+                name = doc.get("metadata", {}).get("name")
+                assert name not in (
+                    "prod-debug-breakglass-reader",
+                    "production-debug-breakglass",
+                ) or doc["kind"].startswith("ValidatingAdmissionPolicy"), doc_file
+
+
+def test_breakglass_role_is_the_workload_reader_without_logs():
+    (role,) = _roles(_docs(BREAKGLASS_FILE)).values()
+    reader = _roles(_docs(RBAC_FILES[0]))["prod-debug-reader"]
+    assert role["rules"] == reader["rules"]
+    assert not FORBIDDEN_RESOURCES & _resources(role)
+    assert "pods/log" not in _resources(role)
+    (switch,) = [d for d in _docs(BREAKGLASS_FILE) if d["kind"] == "ConfigMap"]
+    assert switch["metadata"] == {
+        **switch["metadata"],
+        "name": "production-debug-breakglass",
+        "namespace": "debug-system",
+    }
+    assert switch["data"] == {"enabled": "true"}
 
 
 # --- grant expiry (ADR-SEC-001 section 7, item 2) -----------------------------
@@ -423,3 +543,124 @@ def test_policy_requires_an_expiry_and_freezes_it():
     assert EXPIRES in text
     assert "duration('24h10m')" in text
     assert "variables.expiresAt == variables.oldExpiresAt" in text
+
+
+# --- several namespaces at once (ADR 009) -------------------------------------
+
+
+def test_grant_several_namespaces_at_once(fake):
+    result = fake("--env", "lab", "grant", "app-team-a", "kif-jenkins-throwaway")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.count("== ") == 2
+    assert fake.calls().count("create -f") == 2
+
+
+def test_lab_wildcard_still_requires_the_platform_label(fake):
+    result = fake("--env", "lab", "grant", "anything-new", FAKE_LABEL="<no value>")
+    assert result.returncode == 2
+    assert "not labelled" in result.stderr
+    assert fake.bindings() == []
+
+
+def test_revoke_and_check_several_namespaces(fake):
+    fake("--env", "lab", "grant", "app-team-a", "app-team-b")
+    result = fake("revoke", "app-team-a", "app-team-b")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.count("== ") == 2
+    assert fake("check", "app-team-a", "app-team-b").returncode == 0
+
+
+# --- break-glass (ADR 009) -----------------------------------------------------
+
+BG = ["--env", "lab", "breakglass", "--ticket", "INC-42", "--approved-by", "alice"]
+
+
+def test_breakglass_creates_one_expiring_approved_cluster_binding(fake):
+    result = fake(*BG)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert fake.bindings() == ["prod-debug-breakglass"]
+    crb = fake.manifest("prod-debug-breakglass")
+    assert crb["kind"] == "ClusterRoleBinding"
+    assert "namespace" not in crb["metadata"]
+    assert crb["roleRef"]["name"] == "prod-debug-breakglass-reader"
+    assert crb["subjects"] == [
+        {"kind": "ServiceAccount", "name": "prod-debug-sa", "namespace": "debug-system"}
+    ]
+    notes = crb["metadata"]["annotations"]
+    assert notes["production-debug/ticket"] == "INC-42"
+    assert notes["production-debug/approved-by"] == "alice"
+    assert 3600 - 120 < _expiry(fake, "prod-debug-breakglass") <= 3600
+    assert "BREAK-GLASS active" in result.stdout
+    # Checked in kube-system: metadata yes, logs and Secrets no.
+    assert "list   pods                   expected=yes actual=yes" in result.stdout
+    assert "get    pods/log               expected=no  actual=no" in result.stdout
+
+
+def test_breakglass_revoke_and_check(fake):
+    fake(*BG)
+    assert fake("breakglass-check").returncode == 0
+    result = fake("breakglass-revoke")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert fake.bindings() == []
+    assert "not active" in fake("breakglass-check").stdout
+
+
+@pytest.mark.parametrize(
+    ("args", "extra", "message"),
+    [
+        (
+            [
+                "--env",
+                "production",
+                "breakglass",
+                "--ticket",
+                "T",
+                "--approved-by",
+                "a",
+            ],
+            {"FAKE_CONTEXT": "REPLACE_WITH_PRODUCTION_CONTEXT"},
+            "lab only",
+        ),
+        (
+            ["--env", "explicit", "breakglass", "--ticket", "T", "--approved-by", "a"],
+            {},
+            "lab only",
+        ),
+        (["--env", "lab", "breakglass", "--approved-by", "alice"], {}, "--ticket"),
+        (["--env", "lab", "breakglass", "--ticket", "T"], {}, "--approved-by"),
+        (BG, {"FAKE_WHOAMI": "alice"}, "cannot approve your own"),
+        ([*BG, "--ttl", "2h"], {}, "outside 5m..1h"),
+        ([*BG, "--ttl", "61m"], {}, "outside 5m..1h"),
+        ([*BG, "--logs"], {}, "never includes logs"),
+        (
+            ["--env", "lab", "breakglass", "--ticket", "a b", "--approved-by", "x"],
+            {},
+            "may only contain",
+        ),
+        (
+            ["--env", "lab", "breakglass", "--ticket", "T", "--approved-by", 'x"y'],
+            {},
+            "may only contain",
+        ),
+        (["--env", "lab", "grant", "kube-system"], {}, "only through break-glass"),
+    ],
+)
+def test_breakglass_refusals_create_nothing(fake, args, extra, message):
+    result = fake(*args, **extra)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert message in result.stderr
+    assert fake.bindings() == []
+    assert "create -f" not in fake.calls()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["breakglass-revoke", "app-team-a"],
+        ["--env", "lab", "breakglass", "app-team-a"],
+        ["breakglass-check", "--ticket", "x"],
+        ["--env", "lab", "grant", "app-team-a", "--ticket", "x"],
+    ],
+)
+def test_breakglass_usage_errors(fake, args):
+    assert fake(*args).returncode == 2

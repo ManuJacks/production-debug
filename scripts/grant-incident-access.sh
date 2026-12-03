@@ -1,23 +1,40 @@
 #!/usr/bin/env bash
 # grant-incident-access.sh: give the production-debug ServiceAccount read-only
-# access to ONE allowlisted incident namespace, and take it away afterwards.
+# access to allowlisted incident namespaces, and take it away afterwards.
 #
-#   scripts/grant-incident-access.sh --env <env> grant <namespace> [--logs] [--ttl 4h]
-#   scripts/grant-incident-access.sh revoke <namespace>
-#   scripts/grant-incident-access.sh check  <namespace>
+#   scripts/grant-incident-access.sh --env <env> grant <namespace>... [--logs] [--ttl 4h]
+#   scripts/grant-incident-access.sh revoke <namespace>...
+#   scripts/grant-incident-access.sh check  <namespace>...
 #
-# grant  binds prod-debug-reader (workload metadata) into <namespace>, and
+#   scripts/grant-incident-access.sh --env <env> breakglass --ticket <id> \
+#       --approved-by <name> [--ttl 1h]
+#   scripts/grant-incident-access.sh breakglass-revoke
+#   scripts/grant-incident-access.sh breakglass-check
+#
+# grant  binds prod-debug-reader (workload metadata) into each <namespace>, and
 #        prod-debug-log-reader (pods/log) too when --logs is given. Refused
-#        unless access/<env>.namespaces lists <namespace>, its context=
-#        matches the current kubeconfig context, and the platform has labelled
-#        the namespace production-debug/diagnosable=true. Every grant expires:
+#        unless access/<env>.namespaces lists the namespace (or has a "*" line,
+#        lab only: any namespace, ADR 009), its context= matches the current
+#        kubeconfig context, and the platform has labelled the namespace
+#        production-debug/diagnosable=true. Every namespace is checked before
+#        anything is bound: one refusal grants nothing. Every grant expires:
 #        --ttl (default 4h, 5m to 24h, as <n>m or <n>h) sets the
 #        production-debug/expires-at annotation, the admission guard requires
 #        it, and the prod-debug-grant-reaper CronJob deletes expired grants.
 #        Granting again replaces the bindings with a new expiry.
 # revoke removes both bindings. Never restricted by the allowlist.
-# check  reports what the ServiceAccount can do in <namespace>, and when its
-#        grants expire.
+# check  reports what the ServiceAccount can do in each <namespace>, and when
+#        its grants expire.
+#
+# breakglass  binds prod-debug-breakglass-reader (the same workload metadata,
+#        never logs) in every namespace at once, kube-system included, with one
+#        ClusterRoleBinding. Only when access/<env>.namespaces says
+#        breakglass=enabled (the lab), with --ticket and --approved-by naming
+#        someone other than you, for --ttl 5m to 1h (default 1h). The admission
+#        guard enforces the same shape, and refuses break-glass outright on a
+#        cluster without the lab gate ConfigMap (gitops/clusters/lab).
+# breakglass-revoke  removes it. Never restricted.
+# breakglass-check   reports whether it is active and when it expires.
 #
 # Run with operator credentials. The environment can also come from
 # PROD_DEBUG_ENV. Exit codes: 0 ok, 1 access checks did not match, 2 refused.
@@ -31,12 +48,19 @@ READER_ROLE="${PROD_DEBUG_CLUSTER_ROLE:-prod-debug-reader}"
 LOG_ROLE="${PROD_DEBUG_LOG_ROLE:-prod-debug-log-reader}"
 READER_BINDING="${PROD_DEBUG_BINDING:-prod-debug-reader}"
 LOG_BINDING="${PROD_DEBUG_LOG_BINDING:-prod-debug-log-reader}"
+BREAKGLASS_ROLE="prod-debug-breakglass-reader"
+BREAKGLASS_BINDING="prod-debug-breakglass"
 SUBJECT="system:serviceaccount:${SA_NAMESPACE}:${SA_NAME}"
 EXPIRES_ANNOTATION="production-debug/expires-at"
+TICKET_ANNOTATION="production-debug/ticket"
+APPROVER_ANNOTATION="production-debug/approved-by"
+SYSTEM_NAMESPACES=" $SA_NAMESPACE debug-inspector kube-system kube-public kube-node-lease "
 
 usage() {
-    echo "usage: $0 --env <env> grant <namespace> [--logs] [--ttl <n>m|<n>h]" >&2
-    echo "       $0 revoke|check <namespace>" >&2
+    echo "usage: $0 --env <env> grant <namespace>... [--logs] [--ttl <n>m|<n>h]" >&2
+    echo "       $0 revoke|check <namespace>..." >&2
+    echo "       $0 --env <env> breakglass --ticket <id> --approved-by <name> [--ttl <n>m|<n>h]" >&2
+    echo "       $0 breakglass-revoke|breakglass-check" >&2
     exit 2
 }
 
@@ -47,23 +71,25 @@ refuse() {
 
 env_name="${PROD_DEBUG_ENV:-}"
 logs=no
-ttl="${PROD_DEBUG_TTL:-4h}"
+ttl="${PROD_DEBUG_TTL:-}"
+ticket=""
+approver=""
 args=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --env)
+        --env | --ttl | --ticket | --approved-by)
             [ "$#" -ge 2 ] || usage
-            env_name="$2"
+            case "$1" in
+                --env) env_name="$2" ;;
+                --ttl) ttl="$2" ;;
+                --ticket) ticket="$2" ;;
+                --approved-by) approver="$2" ;;
+            esac
             shift 2
             ;;
         --logs)
             logs=yes
             shift
-            ;;
-        --ttl)
-            [ "$#" -ge 2 ] || usage
-            ttl="$2"
-            shift 2
             ;;
         -*) usage ;;
         *)
@@ -72,20 +98,39 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
-[ "${#args[@]}" -eq 2 ] || usage
+[ "${#args[@]}" -ge 1 ] || usage
 action="${args[0]}"
-ns="${args[1]}"
+namespaces=("${args[@]:1}")
 
-case "$ns" in
-    "$SA_NAMESPACE" | kube-system | kube-public | kube-node-lease)
-        refuse "'$ns' is a system namespace"
+case "$action" in
+    grant)
+        [ "${#namespaces[@]}" -ge 1 ] && [ -z "$ticket$approver" ] || usage
         ;;
+    revoke | check)
+        [ "${#namespaces[@]}" -ge 1 ] && [ "$logs" = no ] && [ -z "$ticket$approver" ] || usage
+        ;;
+    breakglass)
+        [ "${#namespaces[@]}" -eq 0 ] || usage
+        [ "$logs" = no ] || refuse "break-glass never includes logs; grant --logs per namespace"
+        ;;
+    breakglass-revoke | breakglass-check)
+        [ "${#namespaces[@]}" -eq 0 ] && [ "$logs" = no ] && [ -z "$ticket$approver" ] || usage
+        ;;
+    *) usage ;;
 esac
 
-# Prints the namespaces an allowlist file names, after checking its context.
-check_allowlist() {
+for ns in "${namespaces[@]}"; do
+    [[ "$ns" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] ||
+        refuse "'$ns' is not a valid namespace name"
+    [[ "$SYSTEM_NAMESPACES" != *" $ns "* ]] ||
+        refuse "'$ns' is a system namespace; system namespaces are reachable only through break-glass"
+done
+
+# Reads access/<env>.namespaces after checking its context. Sets allowlist_file,
+# allowed (one namespace or "*" per line) and breakglass (the breakglass= value).
+load_allowlist() {
     local file="$ALLOWLIST_DIR/${env_name}.namespaces"
-    local expected current
+    local expected current entries
     [ -n "$env_name" ] || refuse "no environment: pass --env <env> or set PROD_DEBUG_ENV"
     case "$env_name" in
         */* | .*) refuse "invalid environment name '$env_name'" ;;
@@ -96,20 +141,27 @@ check_allowlist() {
     current="$(kubectl config current-context)"
     [ "$current" = "$expected" ] ||
         refuse "current context '$current' is not '$expected' required by $file"
-    sed -e 's/#.*//' -e 's/[[:space:]]//g' "$file" | grep -v -e '^$' -e '^context=' |
-        grep -qx -- "$ns" ||
-        refuse "'$ns' is not in the $env_name allowlist ($file)"
+    entries="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$file" | grep -v -e '^$' || true)"
+    allowed="$(grep -v -e '^context=' -e '^breakglass=' <<<"$entries" || true)"
+    breakglass="$(sed -n 's/^breakglass=//p' <<<"$entries" | head -n 1)"
+    allowlist_file="$file"
 }
 
-# Sets expires_at from $ttl: RFC 3339 UTC, 5 minutes to 24 hours from now.
+allowlisted() {
+    grep -qxF -- "$1" <<<"$allowed" || grep -qxF -- '*' <<<"$allowed"
+}
+
+# Sets expires_at from $ttl (or $1 when no --ttl): RFC 3339 UTC, 5 minutes to
+# $2 minutes from now.
 compute_expiry() {
-    local n minutes
+    local n minutes max="$2"
+    [ -n "$ttl" ] || ttl="$1"
     [[ "$ttl" =~ ^([0-9]+)([mh])$ ]] || refuse "invalid --ttl '$ttl': use <n>m or <n>h"
     n=$((10#${BASH_REMATCH[1]}))
     minutes=$n
     [ "${BASH_REMATCH[2]}" = h ] && minutes=$((n * 60))
-    [ "$minutes" -ge 5 ] && [ "$minutes" -le 1440 ] ||
-        refuse "--ttl '$ttl' is outside 5m..24h"
+    [ "$minutes" -ge 5 ] && [ "$minutes" -le "$max" ] ||
+        refuse "--ttl '$ttl' is outside 5m..$((max / 60))h"
     expires_at="$(date -u -d "+${minutes} minutes" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" ||
         refuse "this date(1) cannot compute times (GNU date required)"
 }
@@ -169,6 +221,13 @@ subjects:
 YAML
 }
 
+show_breakglass() {
+    kubectl get clusterrolebinding "$BREAKGLASS_BINDING" -o go-template="$(printf '%s' \
+        "{{\"$BREAKGLASS_BINDING\"}} expires-at={{index .metadata.annotations \"$EXPIRES_ANNOTATION\"}}" \
+        " ticket={{index .metadata.annotations \"$TICKET_ANNOTATION\"}}" \
+        " approved-by={{index .metadata.annotations \"$APPROVER_ANNOTATION\"}}{{\"\\n\"}}")"
+}
+
 show_expiry() {
     local binding
     for binding in "$READER_BINDING" "$LOG_BINDING"; do
@@ -180,39 +239,112 @@ show_expiry() {
 
 case "$action" in
     grant)
-        check_allowlist
-        kubectl get namespace "$ns" >/dev/null
-        # The platform's approval. The production-debug-access-guard admission
-        # policy enforces the same label server-side; checking here gives a
-        # clear message and also covers clusters without the policy.
-        label="$(kubectl get namespace "$ns" -o go-template='{{index .metadata.labels "production-debug/diagnosable"}}')"
-        [ "$label" = "true" ] ||
-            refuse "namespace '$ns' is not labelled production-debug/diagnosable=true by the platform"
-        compute_expiry
-        bind "$READER_BINDING" "$READER_ROLE"
-        if [ "$logs" = yes ]; then
-            bind "$LOG_BINDING" "$LOG_ROLE"
-        else
-            # A grant without --logs must not inherit logs from an earlier grant.
-            kubectl delete rolebinding "$LOG_BINDING" -n "$ns" --ignore-not-found >/dev/null
-        fi
+        load_allowlist
+        for ns in "${namespaces[@]}"; do
+            allowlisted "$ns" || refuse "'$ns' is not in the $env_name allowlist ($allowlist_file)"
+        done
+        for ns in "${namespaces[@]}"; do
+            kubectl get namespace "$ns" >/dev/null 2>&1 || refuse "namespace '$ns' does not exist"
+            # The platform's approval. The production-debug-access-guard
+            # admission policy enforces the same label server-side; checking
+            # here gives a clear message and also covers clusters without it.
+            label="$(kubectl get namespace "$ns" -o go-template='{{index .metadata.labels "production-debug/diagnosable"}}')"
+            [ "$label" = "true" ] ||
+                refuse "namespace '$ns' is not labelled production-debug/diagnosable=true by the platform"
+        done
+        compute_expiry 4h 1440
+        failed=0
+        for ns in "${namespaces[@]}"; do
+            echo "== $ns"
+            bind "$READER_BINDING" "$READER_ROLE"
+            if [ "$logs" = yes ]; then
+                bind "$LOG_BINDING" "$LOG_ROLE"
+            else
+                # A grant without --logs must not inherit logs from an earlier grant.
+                kubectl delete rolebinding "$LOG_BINDING" -n "$ns" --ignore-not-found >/dev/null
+            fi
+            check yes "$logs" || failed=1
+        done
         echo "access expires at $expires_at ($ttl); the grant reaper removes it then"
-        check yes "$logs"
+        exit "$failed"
         ;;
     revoke)
-        [ "$logs" = no ] || usage
-        kubectl delete rolebinding "$READER_BINDING" "$LOG_BINDING" -n "$ns" --ignore-not-found
-        check no no
+        failed=0
+        for ns in "${namespaces[@]}"; do
+            echo "== $ns"
+            kubectl delete rolebinding "$READER_BINDING" "$LOG_BINDING" -n "$ns" --ignore-not-found
+            check no no || failed=1
+        done
+        exit "$failed"
         ;;
     check)
-        [ "$logs" = no ] || usage
-        workload=no log=no
-        has_binding "$READER_BINDING" && workload=yes
-        has_binding "$LOG_BINDING" && log=yes
-        show_expiry
-        check "$workload" "$log"
+        failed=0
+        for ns in "${namespaces[@]}"; do
+            echo "== $ns"
+            workload=no log=no
+            has_binding "$READER_BINDING" && workload=yes
+            has_binding "$LOG_BINDING" && log=yes
+            show_expiry
+            check "$workload" "$log" || failed=1
+        done
+        exit "$failed"
         ;;
-    *)
-        usage
+    breakglass)
+        load_allowlist
+        [ "$breakglass" = enabled ] ||
+            refuse "break-glass is not enabled for environment '$env_name' ($allowlist_file); it is lab only"
+        [ -n "$ticket" ] || refuse "break-glass needs --ticket <id>"
+        [ -n "$approver" ] || refuse "break-glass needs --approved-by <name>"
+        for value in "$ticket" "$approver"; do
+            [[ "$value" =~ ^[A-Za-z0-9._@:/-]{1,128}$ ]] ||
+                refuse "'$value' may only contain letters, digits and . _ @ : / -"
+        done
+        requester="$(kubectl auth whoami -o jsonpath='{.status.userInfo.username}' 2>/dev/null)" ||
+            refuse "cannot tell who you are (kubectl auth whoami failed)"
+        [ "$approver" != "$requester" ] ||
+            refuse "you ($requester) cannot approve your own break-glass; name the operator who approved it"
+        compute_expiry 1h 60
+        kubectl delete clusterrolebinding "$BREAKGLASS_BINDING" --ignore-not-found >/dev/null
+        kubectl create -f - <<YAML
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ${BREAKGLASS_BINDING}
+  labels:
+    app.kubernetes.io/part-of: production-debug-toolkit
+    production-debug/env: ${env_name}
+  annotations:
+    ${EXPIRES_ANNOTATION}: "${expires_at}"
+    ${TICKET_ANNOTATION}: "${ticket}"
+    ${APPROVER_ANNOTATION}: "${approver}"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ${BREAKGLASS_ROLE}
+subjects:
+  - kind: ServiceAccount
+    name: ${SA_NAME}
+    namespace: ${SA_NAMESPACE}
+YAML
+        echo "BREAK-GLASS active until $expires_at ($ttl): ticket $ticket, requested by $requester, approved by $approver"
+        echo "revoke as soon as the incident is scoped: $0 breakglass-revoke"
+        ns=kube-system
+        check yes no
+        ;;
+    breakglass-revoke)
+        kubectl delete clusterrolebinding "$BREAKGLASS_BINDING" --ignore-not-found
+        ns=kube-system
+        check no no
+        ;;
+    breakglass-check)
+        active=no
+        if kubectl get clusterrolebinding "$BREAKGLASS_BINDING" >/dev/null 2>&1; then
+            active=yes
+            show_breakglass
+        else
+            echo "$BREAKGLASS_BINDING: not active"
+        fi
+        ns=kube-system
+        check "$active" no
         ;;
 esac
