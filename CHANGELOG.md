@@ -5,6 +5,7 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 ## [Unreleased]
 
 - Fix: `record_diagnosis` declares its four tool hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) as a dict literal in its decorator, like every other tool. The running server already advertised them, but source scanners that do not resolve names (M8ven, OpenAI's directory) graded the tool as having none. A test now reads each tool's decorator the same way and requires all four hints as booleans.
+- Tests: `scripts/test-operator-guard.sh` waits until each policy denies a known-bad request before running its cases, as `test-access-guard.sh` already did. Without the wait, a policy applied seconds earlier could let the first cases through: a flaky CI failure, not a policy gap. `test-access-guard.sh` had the same wait, but it never saw a denial: under `pipefail`, the denied `kubectl` failed the `| grep -q` pipe, so it always slept the full 30 s. Both now capture the output first.
 
 ## [0.3.1] - 2026-12-04
 

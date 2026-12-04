@@ -92,6 +92,26 @@ expect() {
 
 at() { date -u -d "$1" +%Y-%m-%dT%H:%M:%SZ; }
 
+# Policies take effect a few seconds after creation (the API server has to
+# load and compile them), so a freshly applied policy can let a request
+# through. Wait until a known-bad request is denied: up to 30 s, then run
+# anyway so the cases report what is wrong.
+# wait_enforced <policy> <manifest>
+wait_enforced() {
+    local i out
+    for i in $(seq 1 30); do
+        # Not a pipe into grep: under pipefail, kubectl's exit status on a
+        # denial would make the pipe fail exactly when the policy works.
+        out="$(kubectl create --dry-run=server -f - <<<"$2" 2>&1)" || true
+        if grep -q "ValidatingAdmissionPolicy '$1'" <<<"$out"; then
+            [ "$i" -eq 1 ] || echo "   ($1 enforced after ${i}s)"
+            return 0
+        fi
+        sleep 1
+    done
+    echo "   ($1 still not enforced after 30s)"
+}
+
 # operator_binding <name> <role> <ticket|-> <expires|-> [extra subject yaml]
 operator_binding() {
     echo "apiVersion: rbac.authorization.k8s.io/v1"
@@ -118,6 +138,7 @@ YAML
 ok_binding() { operator_binding prod-debug-operator cluster-admin "$INCIDENT" "$(at '+2 hours')"; }
 
 echo "== bindings ($ACCESS)"
+wait_enforced "$ACCESS" "$(operator_binding prod-debug-operator cluster-admin "$INCIDENT" -)"
 expect allow "$ACCESS" "operator grant: cluster-admin, ticket, 2h, by a person" "$(ok_binding)"
 expect deny "$ACCESS" "operator grant for 5h" \
     "$(operator_binding prod-debug-operator cluster-admin "$INCIDENT" "$(at '+5 hours')")"
@@ -207,6 +228,8 @@ shell() {
 }
 
 echo "== pods ($PODS)"
+wait_enforced "$PODS" \
+    "$(pod pd-guard-other node-shell - prod-debug-node-shell "  activeDeadlineSeconds: 60" "$(shell_spec)" "$shell_container")"
 expect allow "$PODS" "console by a person" "$(console)"
 expect deny "$PODS" "console by a ServiceAccount" "$(console)" --as="$BINDER"
 expect deny "$PODS" "console by the operator itself" "$(console)" --as="$OPERATOR"
