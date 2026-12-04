@@ -81,15 +81,20 @@ since_epoch=$(($(date -u -d "$since" +%s) - margin))
 from="$(date -u -d "@$since_epoch" +%Y-%m-%dT%H:%M:%SZ)"
 mkdir -p "$out"
 raw="$(mktemp)"
-trap 'rm -f "$raw"' EXIT
 
 mapfile -t nodes < <(kubectl get nodes -l node-role.kubernetes.io/control-plane \
     -o go-template='{{range .items}}{{.metadata.name}}{{"\n"}}{{end}}')
 
 read_ok=()
 read_failed=()
+line_counts=()
+node_out="$(mktemp)"
+trap 'rm -f "$raw" "$node_out"' EXIT
 # On the node: every audit file written since the window opened, narrowed
 # to lines that can concern the session. The precise filter runs here.
+# The live file can hold runs of NUL bytes, left when a node stopped while
+# the API server was writing; grep would then call the file binary and print
+# no lines at all. tr drops them, and -a reads anything else as text.
 # shellcheck disable=SC2016 # expanded by sh on the node, not here
 node_script='set -u
 found=0
@@ -97,7 +102,7 @@ for f in "$1"/audit*.log; do
     [ -f "$f" ] || continue
     [ "$(stat -c %Y "$f")" -ge "$2" ] || continue
     found=1
-    grep -hF -e prod-debug -e debug-operator -e node-shell "$f"
+    tr -d "\000" <"$f" | grep -ahF -e prod-debug -e debug-operator -e node-shell
     rc=$?
     [ "$rc" -le 1 ] || exit "$rc"
 done
@@ -108,11 +113,13 @@ for node in "${nodes[@]}"; do
     # because it is the raw audit stream this script filters.
     # </dev/null: node-shell passes stdin through, like ssh.
     if NODE_SHELL_RECORD_OUTPUT=no node-shell "$node" -- \
-        sh -c "$node_script" sh "$AUDIT_DIR" "$since_epoch" </dev/null >>"$raw" 2>/dev/null; then
+        sh -c "$node_script" sh "$AUDIT_DIR" "$since_epoch" </dev/null >"$node_out" 2>/dev/null; then
         read_ok+=("$node")
     else
         read_failed+=("$node (exit $?)")
     fi
+    line_counts+=("$node=$(wc -l <"$node_out" | tr -d ' ')")
+    cat "$node_out" >>"$raw"
 done
 
 jq -c -R --arg from "$from" --arg ai "$AI_USER" --arg op "$OPERATOR_USER" '
@@ -144,6 +151,7 @@ events="$(wc -l <"$out/apiserver-audit.jsonl" | tr -d ' ')"
         echo "control-plane nodes: none visible. The control plane is managed elsewhere and its provider holds the audit log."
     else
         echo "control-plane nodes read: ${read_ok[*]:-none}"
+        echo "candidate lines per node, before filtering: ${line_counts[*]}"
         [ "${#read_failed[@]}" -eq 0 ] || echo "control-plane nodes NOT read: ${read_failed[*]} (exit 3: no audit file in $AUDIT_DIR)"
     fi
     echo "The cluster's audit policy decides what the API servers record at all; a request it does not"

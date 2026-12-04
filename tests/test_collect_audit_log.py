@@ -33,6 +33,7 @@ FAKE_NODE_SHELL = """#!/usr/bin/env bash
 node="$1"; shift
 echo "$node RECORD=${NODE_SHELL_RECORD_OUTPUT:-yes} $*" >>"$CALLS"
 [ "$node" != "${FAKE_FAIL_NODE:-}" ] || exit 3
+if [ -n "${FAKE_RUN_NODE_SCRIPT:-}" ]; then shift; exec "$@"; fi
 cat "$AUDIT_FIXTURES/$node.log" 2>/dev/null
 echo "node shell noise on stderr" >&2
 """
@@ -267,3 +268,41 @@ def test_falls_back_to_the_host_clock_with_a_wider_margin(run, tmp_path):
     assert "session start (host clock) 2026-12-04T19:00:00Z, less 120s" in (
         result.summary
     )
+
+
+def test_the_node_script_reads_audit_files_that_contain_nul_bytes(run, tmp_path):
+    """A node that stopped mid-write leaves NUL runs in audit.log. GNU grep
+    then calls the file binary and prints no lines: the node was "read" but
+    gave nothing. Seen on the KIF lab on 2026-12-04."""
+    audit_dir = tmp_path / "node-audit"
+    audit_dir.mkdir()
+    before = event("1", AI, resource="pods")
+    after = event("2", OPERATOR, resource="pods", subresource="exec")
+    (audit_dir / "audit.log").write_bytes(
+        (before + "\n").encode() + b"\0" * 512 + (after + "\n").encode()
+    )
+    out = tmp_path / "audit"
+    result = run(
+        str(out),
+        "2020-01-01T00:00:00Z",
+        nodes=["cp1"],
+        AUDIT_LOG_DIR=str(audit_dir),
+        FAKE_RUN_NODE_SCRIPT="1",
+    )
+    assert result.returncode == 0, result.stderr
+    assert [e["auditID"] for e in result.events] == ["1", "2"]
+    assert "candidate lines per node, before filtering: cp1=2" in result.summary
+
+
+def test_the_node_script_reports_a_node_without_audit_files(run, tmp_path):
+    empty = tmp_path / "no-audit"
+    empty.mkdir()
+    result = run(
+        str(tmp_path / "audit"),
+        "2020-01-01T00:00:00Z",
+        nodes=["cp1"],
+        AUDIT_LOG_DIR=str(empty),
+        FAKE_RUN_NODE_SCRIPT="1",
+    )
+    assert result.returncode == 1
+    assert "NOT read: cp1 (exit 3)" in result.summary
