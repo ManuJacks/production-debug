@@ -22,7 +22,6 @@ from mcp.server import (
     INCIDENT_ID_ENV,
     MCP_LOG_ENV,
     NO_INCIDENT_MESSAGE,
-    RECORD_DIAGNOSIS_ANNOTATIONS,
     generate_incident_bundle,
     k8s_list_pods,
     record_diagnosis,
@@ -182,9 +181,11 @@ class TestDebugLog:
 
 class TestRecordDiagnosis:
     def test_annotations(self):
-        assert RECORD_DIAGNOSIS_ANNOTATIONS["readOnlyHint"] is False
-        assert RECORD_DIAGNOSIS_ANNOTATIONS["destructiveHint"] is False
-        assert RECORD_DIAGNOSIS_ANNOTATIONS["openWorldHint"] is False
+        ann = _decorator_annotations()["record_diagnosis"]
+        assert ann["readOnlyHint"] is False
+        assert ann["destructiveHint"] is False
+        assert ann["idempotentHint"] is False
+        assert ann["openWorldHint"] is False
 
     def test_refused_without_incident(self):
         assert record_diagnosis(**_diagnosis())["error"] == NO_INCIDENT_MESSAGE
@@ -273,3 +274,41 @@ def test_main_starts_without_incident_and_refuses_calls(monkeypatch, capsys):
     out = capsys.readouterr().out.splitlines()
     assert json.loads(out[0])["status"] == "ready"
     assert json.loads(out[1])["result"]["error"] == NO_INCIDENT_MESSAGE
+
+
+HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
+
+
+def _decorator_annotations() -> dict[str, dict]:
+    """Each tool's annotations as written in its @mcp.tool decorator.
+
+    Registry scanners (M8ven, OpenAI's directory) read the source and do
+    not resolve names, so the annotations must be a dict literal there."""
+    import ast
+
+    tree = ast.parse(Path(server.__file__).read_text())
+    found = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for dec in node.decorator_list:
+            if not (
+                isinstance(dec, ast.Call)
+                and isinstance(dec.func, ast.Attribute)
+                and dec.func.attr == "tool"
+            ):
+                continue
+            kw = {k.arg: k.value for k in dec.keywords}
+            assert isinstance(kw.get("annotations"), ast.Dict), (
+                f"{node.name}: annotations must be a dict literal in the decorator"
+            )
+            found[node.name] = ast.literal_eval(kw["annotations"])
+    return found
+
+
+def test_every_tool_declares_all_four_hints_in_its_decorator():
+    found = _decorator_annotations()
+    assert len(found) == 13
+    for name, ann in found.items():
+        for hint in HINTS:
+            assert type(ann.get(hint)) is bool, f"{name}: {hint}"

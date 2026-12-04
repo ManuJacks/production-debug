@@ -169,9 +169,11 @@ switch() { # switch <absent|true|false>
 # Policies take effect a few seconds after creation (the API server has to
 # load and compile them). Wait until a known-bad request is denied.
 for _ in $(seq 1 30); do
-    if kubectl create rolebinding pd-guard-probe -n "$UNAPPROVED" \
-        --clusterrole=prod-debug-reader --serviceaccount="$SA" --dry-run=server 2>&1 |
-        grep -q "ValidatingAdmissionPolicy '$POLICY'"; then
+    # Not a pipe into grep: under pipefail, kubectl's exit status on a
+    # denial would make the pipe fail exactly when the policy works.
+    probe="$(kubectl create rolebinding pd-guard-probe -n "$UNAPPROVED" \
+        --clusterrole=prod-debug-reader --serviceaccount="$SA" --dry-run=server 2>&1)" || true
+    if grep -q "ValidatingAdmissionPolicy '$POLICY'" <<<"$probe"; then
         break
     fi
     sleep 1

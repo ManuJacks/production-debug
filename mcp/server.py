@@ -1016,17 +1016,6 @@ def record_diagnosis_impl(
     return {"status": "success", "recorded_at": record["recorded_at"], "path": path}
 
 
-RECORD_DIAGNOSIS_ANNOTATIONS: dict[str, Any] = {
-    "title": "Record Diagnosis",
-    # Appends to a local file in the server's own output directory: not
-    # read-only, but it changes nothing in the cluster or on any host.
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": False,
-}
-
-
 # Initialize FastMCP if available, otherwise provide mock decorator pattern
 try:
     from fastmcp import FastMCP
@@ -1149,7 +1138,17 @@ def generate_incident_bundle(incident_id: str | None = None) -> dict[str, Any]:
         "to the server's own diagnosis file and debug log; changes nothing in "
         "the cluster or on any host."
     ),
-    annotations=RECORD_DIAGNOSIS_ANNOTATIONS,
+    # Inline, like every tool's: registry scanners read the decorator's
+    # source and do not resolve names. Appends to a local file in the
+    # server's own output directory: not read-only, but it changes nothing
+    # in the cluster or on any host.
+    annotations={
+        "title": "Record Diagnosis",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
 )
 @incident_tool("record_diagnosis")
 def record_diagnosis(
