@@ -81,6 +81,7 @@ In the console:
 node-shell <node>                                   # interactive root shell (chroot /host)
 node-shell <node> -- systemctl restart containerd   # one command
 node-shell <node> -- tee /etc/x < local-file        # write a file on the node from the console
+node-shell <node> -- systemd-run --on-active=3 systemctl restart containerd   # restart without cutting the shell
 ```
 
 Each call creates one privileged pod pinned to `<node>`: host PID, IPC and
@@ -92,7 +93,11 @@ refuses any pod in `debug-operator` that is not this shape.
 ### Step 3 — Diagnose and fix
 
 The node's own tools work inside the shell (`crictl`, `systemctl`,
-`journalctl`, `iptables`, `ipvsadm`, `nsenter`). The session log for each
+`journalctl`, `iptables`, `ipvsadm`, `nsenter`). Restarting containerd
+directly (`systemctl restart containerd`) cuts the node shell's own
+connection, and your console's if it runs on that node: hand it to systemd as
+above, and run `scripts/incident-session.sh console` again to reattach. The
+session log for each
 node shell, `node-shell-<node>-<time>.log`, records everything shown on
 screen, both ways. The node's shell history is not written.
 
@@ -103,7 +108,8 @@ scripts/incident-session.sh close --out <dir>
 ```
 
 This bundles the operator's bash history, session log and node-shell logs
-with the AI's debug log and diagnoses, verifies the bundle locally, and only
+with the AI's debug log and diagnoses and the API server's audit events for
+the session, verifies the bundle locally, and only
 then removes the pods and grants. Close before the session's deadline:
 `scripts/incident-session.sh status` shows it.
 

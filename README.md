@@ -121,6 +121,7 @@ Every row below is enforced in code and covered by a test or a demo check. Anyth
 | Only consoles and node shells of a fixed shape run in `debug-operator`; node shells have no token, a pinned image and node, and end within 1 h | `production-debug-operator-pods` admission policy | `scripts/test-operator-guard.sh` (live), `tests/test_incident_session.py` |
 | The AI's identity cannot `exec`, `attach`, create pods or create tokens in the operator's namespace | RBAC: `prod-debug-sa` holds read verbs only | `scripts/test-operator-guard.sh` (`can-i` cases), `tests/test_incident_session.py` |
 | An incident session ends only after its bundle verifies locally | `scripts/incident-session.sh close` | `tests/test_incident_session.py` |
+| The bundle carries the API server's own audit events for the session, from the API server's clock | `scripts/collect-audit-log.sh` | `tests/test_collect_audit_log.py` |
 
 ### Limitations
 
@@ -661,7 +662,9 @@ scripts/incident-session.sh close --out ./evidence
 
 - **The AI** runs in `debug-system/prod-debug-mcp` as `prod-debug-sa`, with only the grants `start` made for this incident (`--grant` per namespace, or lab-only `--breakglass --approved-by <name>` cluster-wide). It can record its diagnosis with `record_diagnosis`; that is an opinion for you, not an action.
 - **You** work in `debug-operator/prod-debug-operator`. One tmux pane follows the AI's debug log, so you see each tool call and its diagnosis as it happens. Your console never depends on the AI's pod. `node-shell <node>` opens a root shell on any node, and `node-shell <node> -- <command>` runs one command there.
-- **The record:** every shell you open appends to one timestamped bash history; the logged shell pane and every node shell record what was on screen. `close` bundles those with the AI's debug log and diagnoses, with `session.json` (who opened and closed it), and verifies the archive twice, in the pod and locally, before ending the session. If the bundle does not verify, nothing is removed.
+- **The record:** every shell you open appends to one timestamped bash history; the logged shell pane and every node shell record what was on screen. `close` bundles those with the AI's debug log and diagnoses, the API server's own audit events for the session (read from each control-plane node; see `audit/summary.txt` for what the cluster's audit policy records), and `session.json` (who opened and closed it). It verifies the archive twice, in the pod and locally, before ending the session. If the bundle does not verify, nothing is removed.
+- **Networks that deny by default:** the operator console may connect anywhere (`operator-console-egress`); nothing may connect to it.
+- **Restarting containerd** on a node breaks the exec stream through it. Use `node-shell <node> -- systemd-run --on-active=3 systemctl restart containerd`; if your console drops, `console` reattaches.
 - **Expiry:** the operator grant, both pods, and the AI's grants for the incident all end at `--ttl` (at most 4 h), even if nobody closes the session; the grant reaper removes the operator grant. Collect before then, because the pods' storage ends with them.
 
 ### Preflight checks

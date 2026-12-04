@@ -64,8 +64,30 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
   `script -f -q <file> bash`, which util-linux 2.38 rejects; no session log
   was ever written. It now runs `script -f -q -c bash <file>`. In an incident
   session's operator console, pane 3 follows the AI's MCP debug log.
-- The toolkit image links `node-shell`. Incident sessions need image 0.3.0 or
-  later.
+- Security: incident bundles carry the **Kubernetes API audit events** for
+  the session. New `collect-audit-log` (in the image; `close` runs it) reads
+  each control-plane node's audit log through `node-shell`, from 10 s before
+  the session's first object was created by the API server's clock, and keeps
+  the two session identities' requests and the requests about the session's
+  objects (`audit/apiserver-audit.jsonl`, `audit/summary.txt`). A node that
+  cannot be read is noted in `session.json` and does not block closing; a
+  managed control plane is noted as such. `node-shell` gains
+  `NODE_SHELL_RECORD_OUTPUT=no` (command and status logged, output not), used
+  for the raw audit stream.
+- `k8s/incident-session.yaml`: NetworkPolicy `operator-console-egress`, so the
+  operator console works on clusters that deny by default (egress only).
+- `node-shell` no longer prints the expected Pod Security "restricted"
+  warning for every node shell (other warnings and errors still show), and
+  documents that it passes stdin through like ssh, and how to restart
+  containerd without cutting its own connection
+  (`systemd-run --on-active=3 systemctl restart containerd`).
+- Verified end to end on the kubernetes-in-finance HA lab (Kubernetes
+  v1.36.6, three control planes, Cilium default-deny): both admission test
+  suites, the Jenkins registry-trust incident from fault to recovery build
+  with the fix made through `node-shell`, and `close` with audit events from
+  all three control planes.
+- The toolkit image links `node-shell` and `collect-audit-log`. Incident
+  sessions need image 0.3.0 or later.
 
 - Security: diagnostic access can now reach any namespace when an incident
   needs it, without standing access ([ADR 009](docs/adr/009-any-namespace-on-demand-and-lab-breakglass.md)).

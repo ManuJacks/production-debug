@@ -128,13 +128,29 @@ limit that namespace.
 ### 5. One bundle at close
 
 `incident-session.sh close --out <dir>` copies the MCP debug log and
-diagnoses into the operator pod, records who opened and closed the session,
+diagnoses into the operator pod, collects the session's Kubernetes API audit
+events (`collect-audit-log`, below), records who opened and closed the session,
 builds the bundle there with `incident_bundle.sh` (redact, verify, archive),
 copies it out and verifies it again locally. Only then does it end the
 session: pods, the operator binding, the AI's grants recorded against the
 incident, break-glass for the incident, and the session's Secret and
 ConfigMaps. If anything in that chain fails, nothing is removed. `abort`
 ends a session without collecting, after the incident ID is typed again.
+
+The audit events come from the API servers themselves, so they are the one
+part of the record that neither the AI nor the operator writes.
+`collect-audit-log` reads each control-plane node's audit log files through
+`node-shell` (they are root-only on the node), from 10 seconds before the
+session's first object was created, by the API server's clock. It keeps the
+requests made by the two session identities and the requests about the
+session's objects, and leaves out nodes and controllers. Where no
+control-plane nodes are visible (a managed control plane), the bundle says
+that the provider holds the audit log. What appears depends on the cluster's
+audit policy, and the summary says so.
+
+On a cluster whose network policy denies by default, the operator console
+gets egress to anything (`operator-console-egress`), and nothing may connect
+to it. The MCP pod's egress stays as narrow as the cluster's policies make it.
 
 ## Consequences
 
@@ -163,5 +179,16 @@ ends a session without collecting, after the incident ID is typed again.
 - Node shells run with host PID, IPC and network namespaces and the node's
   root filesystem. That is the point of them; the record of what was done is
   the node-shell log, not the node's shell history, which is not written.
-- The scripts need a toolkit image that contains `node-shell` and the
-  incident-aware MCP server: version 0.3.0 or later.
+- The scripts need a toolkit image that contains `node-shell`,
+  `collect-audit-log` and the incident-aware MCP server: version 0.3.0 or
+  later.
+- Audit coverage is the cluster's decision. kubectl 1.30 and later opens
+  `exec` over WebSockets, which the API server audits as `get` on
+  `pods/exec`; a policy that records only writes misses every interactive
+  session. The kubernetes-in-finance lab had exactly that gap
+  (CHG-2026-12-04-audit-exec there).
+- Restarting containerd on a node breaks the exec stream into that node's
+  shell, and into the console if it runs on that node: both run through
+  containerd. `node-shell <node> -- systemd-run --on-active=3 systemctl restart containerd`
+  returns before the restart; `console` reattaches to the running tmux
+  session.

@@ -410,6 +410,12 @@ throwaway cluster; not yet on the HA lab):
 13. **`debug-operator` runs Pod Security `privileged`.** Node shells need it.
     Admission rules P1 to P4 are what limit the namespace; Pod Security warns
     and audits at `restricted`.
+14. **Audit coverage depends on the cluster's audit policy.** The incident
+    bundle carries the API server's own record of the session, but only what
+    the policy records. kubectl 1.30+ sends `exec` as a WebSocket `GET` on
+    `pods/exec`; a policy that records writes only misses interactive
+    sessions. On a managed control plane, the provider holds the audit log
+    and the bundle says so.
 
 ## 8. Change history
 
@@ -423,4 +429,5 @@ throwaway cluster; not yet on the HA lab):
 | 2026-11-27 | Debug pod self-expiry (`activeDeadlineSeconds: 3600`) | PR #17 |
 | 2026-11-27 | Grant expiry: `--ttl`, admission Rules 4 and 5, grant reaper CronJob | PR #18 |
 | 2026-12-03 | Lab `*` allowlist, multi-namespace grants, lab break-glass (Rules 6 and 7, gate policy), worker inspector in `debug-inspector` with a standing read grant; 45 live cases | ADR 009 |
+| 2026-12-04 | Incident bundles include the session's Kubernetes API audit events (`collect-audit-log`); operator console egress on default-deny clusters; verified on the KIF HA lab | ADR 010 |
 | 2026-12-04 | Incident sessions: MCP pod and operator pod, incident-gated MCP tools with a debug log and `record_diagnosis`, operator grant (rules O1 to O3), operator pod policy (P1 to P4), `node-shell`, privileged variant removed; 44 live cases | ADR 010 |

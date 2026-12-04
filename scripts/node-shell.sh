@@ -5,7 +5,14 @@
 #   node-shell <node> -- <command>...  run one command as root on the node;
 #                                      stdin is passed through, so
 #                                      node-shell w1 -- tee /etc/x < local-file
-#                                      writes a file on the node
+#                                      writes a file on the node. Like ssh, it
+#                                      reads stdin: in a script that reads its
+#                                      own input, add </dev/null.
+#
+# Restarting containerd on a node breaks the exec stream into that node's
+# shell, and into any console on the same node, because both run through
+# containerd. Hand the restart to systemd so the call returns first:
+#   node-shell w1 -- systemd-run --on-active=3 systemctl restart containerd
 #
 # Creates a short-lived privileged pod pinned to <node>: the node's root
 # filesystem at /host, its PID, IPC and network namespaces, no ServiceAccount
@@ -15,7 +22,10 @@
 #
 # Everything shown on screen, both ways, is recorded in
 # $INCIDENT_LOG_DIR/node-shell-<node>-<time>.log, which the incident bundle
-# collects. The node's own shell history is not written.
+# collects. The node's own shell history is not written. With
+# NODE_SHELL_RECORD_OUTPUT=no, a one-command call records the command and its
+# exit status but not its output (collect-audit-log uses this for the raw
+# audit stream it filters); an interactive shell is always recorded.
 #
 # Runs in the operator pod, where the environment names the incident and the
 # image. The production-debug-operator-pods admission policy refuses any node
@@ -73,7 +83,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-kubectl create -f - >/dev/null <<YAML
+# debug-operator warns at Pod Security "restricted" (ADR 010): every node
+# shell would print that warning. Show any other output; fail on errors.
+if ! create_out="$(kubectl create -f - 2>&1 >/dev/null <<YAML
 apiVersion: v1
 kind: Pod
 metadata:
@@ -111,6 +123,11 @@ spec:
         path: /
         type: Directory
 YAML
+)"; then
+    echo "$create_out" >&2
+    exit 1
+fi
+grep -v '^Warning: would violate PodSecurity' <<<"$create_out" >&2 || true
 
 echo "node shell $pod on $node for incident $INCIDENT; recording to $log" >&2
 kubectl wait --for=condition=Ready "pod/$pod" -n "$NAMESPACE" --timeout=120s >/dev/null
@@ -124,7 +141,14 @@ kubectl wait --for=condition=Ready "pod/$pod" -n "$NAMESPACE" --timeout=120s >/d
     fi
 } >>"$log"
 
-if [ "${#command[@]}" -gt 0 ]; then
+if [ "${#command[@]}" -gt 0 ] && [ "${NODE_SHELL_RECORD_OUTPUT:-yes}" = no ]; then
+    echo "# output not recorded (NODE_SHELL_RECORD_OUTPUT=no)" >>"$log"
+    set +e
+    kubectl exec -i -n "$NAMESPACE" "$pod" -c shell -- \
+        chroot /host /usr/bin/env HISTFILE=/dev/null "${command[@]}" 2>&1
+    status=$?
+    set -e
+elif [ "${#command[@]}" -gt 0 ]; then
     set +e
     kubectl exec -i -n "$NAMESPACE" "$pod" -c shell -- \
         chroot /host /usr/bin/env HISTFILE=/dev/null "${command[@]}" 2>&1 | tee -a "$log"

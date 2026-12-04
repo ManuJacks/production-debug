@@ -56,6 +56,26 @@ metadata:
     pod-security.kubernetes.io/warn: restricted
     pod-security.kubernetes.io/audit: restricted
 ---
+# The operator is not limited (ADR 010): on a cluster whose network policy
+# denies by default, the console may still reach the API server, the nodes and
+# anything else it needs. Egress only; nothing may connect to the console.
+# Node shells use the host network, which pod network policy does not cover.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: operator-console-egress
+  namespace: debug-operator
+  labels:
+    app.kubernetes.io/part-of: production-debug-toolkit
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: production-debug
+      app.kubernetes.io/component: operator-console
+  policyTypes: [Egress]
+  egress:
+    - {}
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:

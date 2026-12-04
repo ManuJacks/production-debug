@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -36,7 +37,9 @@ case "$args" in
   auth\ whoami*) [ -z "${FAKE_WHOAMI_FAIL:-}" ] || exit 1; echo "$FAKE_USER"; exit 0 ;;
   "create -f -"*)
     n=$(ls "$STATE"/created.*.yaml 2>/dev/null | wc -l)
-    cat >"$STATE/created.$n.yaml"; exit 0 ;;
+    cat >"$STATE/created.$n.yaml"
+    [ -z "${FAKE_CREATE_STDERR:-}" ] || printf '%b' "$FAKE_CREATE_STDERR" >&2
+    exit "${FAKE_CREATE_STATUS:-0}" ;;
   wait*) [ -z "${FAKE_WAIT_FAIL:-}" ] || exit 1; exit 0 ;;
   get\ node\ *) [ -z "${FAKE_NO_NODE:-}" ] || exit 1; exit 0 ;;
   get\ pod/prod-debug-*|get\ pod\ prod-debug-*)
@@ -58,6 +61,7 @@ case "$args" in
     echo "verification_report=/tmp/incident-bundle/out/${FAKE_ARCHIVE_NAME%.tar.gz}.verification.json"
     exit 0 ;;
   exec\ *\ test\ -f\ *) exit 0 ;;
+  exec\ *collect-audit-log*) exit "${FAKE_AUDIT_STATUS:-0}" ;;
   exec\ *cat\ /tmp/incident-bundle/out/*.tar.gz) cat "$FAKE_ARCHIVE"; exit 0 ;;
   exec\ *cat\ /tmp/incident-bundle/out/*.json) echo '{}'; exit 0 ;;
   exec\ *cat\ /tmp/incident-bundle/mcp/*) echo '{"event":"tool_call"}'; exit 0 ;;
@@ -303,6 +307,10 @@ def test_operator_pod_records_history_and_follows_the_mcp_log(started):
     assert env["INCIDENT_LOG_DIR"] == "/tmp/incident-bundle/operator"
     assert env["MCP_LOG_POD"] == "prod-debug-mcp"
     assert "@sha256:" in env["NODE_SHELL_IMAGE"]
+    # collect-audit-log reads the API server audit log from this moment.
+    assert re.fullmatch(
+        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", env["INCIDENT_SESSION_STARTED"]
+    )
 
 
 def test_start_grants_the_ai_for_the_incident_with_the_same_ttl(started):
@@ -481,12 +489,36 @@ def test_close_collects_verifies_then_ends_the_session(fake, archive):
         i for i, c in enumerate(calls) if c.startswith("exec -i -n debug-operator")
     ]
     assert copies and max(copies) < bundle_call
+    # The API server audit log was collected into the evidence, before
+    # session.json and the bundle.
+    audit_call = next(i for i, c in enumerate(calls) if "collect-audit-log" in c)
+    assert calls[audit_call].endswith(
+        "-c console -- collect-audit-log /tmp/incident-bundle/operator/audit"
+    )
+    assert audit_call < bundle_call
     session = json.loads(fake.stdin_files()[-1].read_text())
     assert session["incident_id"] == "SIM-1"
     assert session["closed_by"] == "kubernetes-admin"
+    assert "audit" not in session["notes"]
     # Teardown only after the bundle was verified here.
     first_delete = next(i for i, c in enumerate(calls) if c.startswith("delete"))
     assert first_delete > bundle_call
+
+
+def test_close_notes_an_unreadable_audit_log_and_still_closes(fake, archive):
+    result = fake(
+        "close",
+        "--out",
+        str(fake.tmp / "evidence"),
+        FAKE_OPEN="SIM-1",
+        FAKE_ARCHIVE=str(archive),
+        FAKE_ARCHIVE_NAME=archive.name,
+        FAKE_AUDIT_STATUS="1",
+        PROD_DEBUG_PYTHON=os.environ.get("PYTHON", "python3"),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    session = json.loads(fake.stdin_files()[-1].read_text())
+    assert "audit log could not be read" in session["notes"]
 
 
 def test_close_keeps_the_session_when_the_bundle_does_not_verify(fake, tmp_path):
@@ -594,6 +626,52 @@ def test_node_shell_command_runs_in_a_pinned_pod_that_is_deleted(fake):
     assert "incident=SIM-1 node=tf-ha-worker1" in text
     assert "# command: systemctl restart containerd" in text
     assert "status=0" in text
+
+
+def test_node_shell_can_leave_a_commands_output_out_of_its_log(fake):
+    log_dir = fake.tmp / "operator"
+    result = fake(
+        "cp1", "--", "cat", "/var/log/kubernetes/audit/audit.log",
+        script=NODE_SHELL,
+        INCIDENT_LOG_DIR=str(log_dir),
+        NODE_SHELL_RECORD_OUTPUT="no",
+        **NODE_ENV,
+    )  # fmt: skip
+    assert result.returncode == 0, result.stderr
+    (log,) = log_dir.glob("node-shell-cp1-*.log")
+    text = log.read_text()
+    # The command and its status are still recorded.
+    assert "# command: cat /var/log/kubernetes/audit/audit.log" in text
+    assert "# output not recorded (NODE_SHELL_RECORD_OUTPUT=no)" in text
+    assert "status=0" in text
+
+
+def test_node_shell_hides_only_the_expected_pod_security_warning(fake):
+    result = fake(
+        "w1", "--", "true",
+        script=NODE_SHELL,
+        FAKE_CREATE_STDERR=(
+            'Warning: would violate PodSecurity "restricted:latest": host namespaces\\n'
+            "Warning: something else\\n"
+        ),
+        **NODE_ENV,
+    )  # fmt: skip
+    assert result.returncode == 0, result.stderr
+    assert "PodSecurity" not in result.stderr
+    assert "Warning: something else" in result.stderr
+
+
+def test_node_shell_reports_a_refused_pod(fake):
+    result = fake(
+        "w1", "--", "true",
+        script=NODE_SHELL,
+        FAKE_CREATE_STATUS="1",
+        FAKE_CREATE_STDERR="Error from server (Forbidden): denied by production-debug-operator-pods\\n",
+        **NODE_ENV,
+    )  # fmt: skip
+    assert result.returncode == 1
+    assert "production-debug-operator-pods" in result.stderr
+    assert not any(c.startswith("exec") for c in fake.calls())
 
 
 def test_node_shell_deletes_the_pod_when_it_never_becomes_ready(fake):
@@ -726,7 +804,22 @@ def test_lab_overlay_gives_the_mcp_pod_lab_egress_and_production_does_not():
 
 
 def test_scripts_are_executable_and_in_the_image():
-    for script in (SESSION, NODE_SHELL):
+    for script in (SESSION, NODE_SHELL, ROOT / "scripts" / "collect-audit-log.sh"):
         assert os.access(script, os.X_OK), script
     dockerfile = (ROOT / "docker/Dockerfile").read_text()
     assert "/usr/local/bin/node-shell.sh /usr/local/bin/node-shell" in dockerfile
+    assert (
+        "/usr/local/bin/collect-audit-log.sh /usr/local/bin/collect-audit-log"
+        in dockerfile
+    )
+
+
+def test_operator_console_egress_is_open_and_nothing_else_is_selected():
+    docs = list(yaml.safe_load_all((ROOT / "k8s/incident-session.yaml").read_text()))
+    (policy,) = [d for d in docs if d and d["kind"] == "NetworkPolicy"]
+    assert policy["metadata"]["namespace"] == "debug-operator"
+    selector = policy["spec"]["podSelector"]["matchLabels"]
+    assert selector["app.kubernetes.io/component"] == "operator-console"
+    # Egress only: it never opens the console to inbound connections.
+    assert policy["spec"]["policyTypes"] == ["Egress"]
+    assert policy["spec"]["egress"] == [{}]

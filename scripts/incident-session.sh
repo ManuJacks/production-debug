@@ -103,6 +103,7 @@ approver=""
 jenkins_file=""
 ca_file=""
 out=""
+started_at=""
 args=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -424,6 +425,8 @@ spec:
           value: ${OP_DIR}
         - name: INCIDENT_ROLE
           value: operator
+        - name: INCIDENT_SESSION_STARTED
+          value: "${started_at}"
         - name: MCP_LOG_POD
           value: ${MCP_POD}
         - name: MCP_LOG_NAMESPACE
@@ -496,6 +499,8 @@ teardown() {
 
 start() {
     local namespaces=() ns
+    # The audit log is collected from this moment (collect-audit-log).
+    started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     check_incident
     check_context
     whoami_person
@@ -664,10 +669,16 @@ close() {
         notes="The MCP pod was gone at close: its debug log and diagnoses are not in this bundle."
     fi
 
+    echo "== collecting the API server audit log"
+    if ! kubectl exec -n "$OP_NS" "$OP_POD" -c console -- collect-audit-log "$OP_DIR/audit"; then
+        notes="$notes The API server audit log could not be read from every control-plane node (audit/summary.txt)."
+    fi
+
     echo "== recording the session"
     kubectl exec -i -n "$OP_NS" "$OP_POD" -c console -- sh -c 'cat > "$1/session.json"' sh "$OP_DIR" <<EOF
 {
   "incident_id": "$incident",
+  "session_started": "$(kubectl get pod "$OP_POD" -n "$OP_NS" -o jsonpath='{.spec.containers[0].env[?(@.name=="INCIDENT_SESSION_STARTED")].value}')",
   "operator_pod_started": "$(kubectl get pod "$OP_POD" -n "$OP_NS" -o go-template='{{.metadata.creationTimestamp}}')",
   "opened_by": "$(kubectl get pod "$OP_POD" -n "$OP_NS" -o go-template="{{index .metadata.annotations \"$REQUESTER_ANNOTATION\"}}")",
   "closed_by": "$closer",
