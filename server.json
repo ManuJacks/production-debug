@@ -13,11 +13,21 @@
     {
       "registryType": "oci",
       "identifier": "ghcr.io/manujacks/production-debug:latest",
-      "transport": { "type": "stdio" },
+      "transport": {
+        "type": "stdio"
+      },
       "packageArguments": [
-        { "type": "positional", "value": "mcp" }
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
       ],
       "environmentVariables": [
+        {
+          "name": "PRODUCTION_DEBUG_INCIDENT_ID",
+          "description": "Incident every tool call is recorded against. The server starts without it, but refuses tool calls until it is set.",
+          "isRequired": false
+        },
         {
           "name": "JENKINS_USER",
           "description": "Jenkins user for jenkins_get_job_info (optional)",

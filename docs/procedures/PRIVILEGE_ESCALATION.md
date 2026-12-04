@@ -1,171 +1,116 @@
 # Privilege Escalation Procedure
 
 > **Classification**: Operational Procedure — Production Access  
-> **Applies to**: `production-debug` container on Kubernetes clusters and VM/bare-metal hosts  
+> **Applies to**: `production-debug` on Kubernetes clusters and VM/bare-metal hosts  
 > **Owner**: On-call SRE / Platform Engineering  
-> **Related ADR**: [ADR-001 Safe-by-Default](../adr/001-safe-by-default-execution.md), [ADR-004 No SSH by Default](../adr/004-production-access-no-ssh-by-default.md)
+> **Related ADRs**: [ADR-001 Safe-by-Default](../adr/001-safe-by-default-execution.md), [ADR-004 No SSH by Default](../adr/004-production-access-no-ssh-by-default.md), [ADR 010 Incident sessions](../adr/010-incident-sessions-mcp-pod-and-operator-pod.md)
 
 ---
 
 ## Why Escalation Exists
 
-The default `production-debug` pod drops all Linux capabilities and runs as non-root UID 10001. This covers the normal read-only triage path. A small number of tools require elevated capabilities that are available only through the separately approved privileged overlay:
+The standard `production-debug` pod, and the AI's MCP pod, run as non-root
+UID 10001 with every Linux capability dropped and a read-only root
+filesystem. That covers reading the cluster. Some work needs root on a node:
 
-| Tool | Required Capability | Why |
-|---|---|---|
-| `iptables` / `ip6tables` | `NET_ADMIN` | Read/modify netfilter chains |
-| `ipvsadm` | `NET_ADMIN` | Read IPVS forwarding table (kube-proxy IPVS mode) |
-| `tshark` promiscuous mode | `NET_ADMIN` + `NET_RAW` | Capture all frames on the interface |
-| `ethtool` write ops | `NET_ADMIN` | Modify NIC settings (reads work without it) |
-| `nsenter --net/--pid` | `SYS_PTRACE` | Enter another process's namespace |
-| `nsenter --mount` | `SYS_ADMIN` | Enter another process's mount namespace |
-| `crictl` | CRI socket volume mount | Inspect container runtime directly |
+| Need | Examples |
+|---|---|
+| Node firewall and service proxy | `iptables`, `ipvsadm`, `conntrack` |
+| Container runtime | `crictl ps/inspect/logs/pull`, `systemctl restart containerd` |
+| Node files | `/etc/containerd/certs.d/…`, kubelet configuration, journald |
+| Host namespaces | `nsenter` into a process, host network capture |
+
+On Kubernetes this is done **only by a human operator, in an incident
+session** ([ADR 010](../adr/010-incident-sessions-mcp-pod-and-operator-pod.md)),
+with `node-shell`. There is no standing privileged pod: the former
+`k8s/debug-pod-privileged.yaml` ran as the AI's diagnostic identity and was
+removed.
 
 > [!IMPORTANT]
-> `NET_ADMIN` and `SYS_ADMIN` are **privileged capabilities**. They must never be granted permanently. Use only the minimum required, only for the duration of the incident.
+> The AI's identity (`prod-debug-sa`) never gets node access, `exec`, or pod
+> creation. Node-level evidence for the AI comes from the read-only worker
+> inspector.
 
 ---
 
-## Escalation Decision Tree
+## Decision Tree
 
 ```
-Start: Need a network diagnostic tool
+Need to look at or change something on a node?
          │
          ▼
-Does it work in the standard pod?
-  (kubectl apply -f k8s/debug-pod.yaml)
+Can the AI's read-only tools or the worker inspector show it?
          │
-    YES ─┤─────────────────────────────► Use standard pod. Done.
+    YES ─┤──────────────► Use them (MCP pod). Done.
          │
         NO
-         │
          ▼
-Which capability is specifically needed?
+Is an incident session open?
          │
-    NET_RAW only ─────────────────────► Standard pod already has it. Done.
-         │
-    NET_ADMIN (iptables/ipvsadm/ethtool)
-         │
+     NO ─┤──────────────► Open one with your admin credentials:
+         │                scripts/incident-session.sh --env <env> start --incident <id>
+        YES
          ▼
-    Open change ticket → get peer approval → use debug-pod-privileged.yaml
-         │
-    SYS_ADMIN (nsenter --mount)
-         │
-         ▼
-    Requires approval from the role designated by local break-glass policy → use debug-pod-privileged.yaml
-         │
-    hostPID needed
-         │
-         ▼
-    Document specific PID/namespace target in incident ticket
+scripts/incident-session.sh console   →   node-shell <node>
 ```
 
 ---
 
-## Procedure: Kubernetes — Elevated Debug Pod
+## Procedure: Kubernetes — node-shell from the operator console
 
-### Step 1 — Pre-escalation Checklist
-
-Before deploying the privileged pod you **must**:
-
-- [ ] Have an open incident ticket (e.g. `INCIDENT-1234`)
-- [ ] Have approval from the role designated by the local break-glass policy documented in the ticket
-- [ ] Know the specific node you need to target (or accept cluster-wide scheduling)
-- [ ] Confirm the standard pod was insufficient (document what failed)
-
-### Step 2 — Annotate and Apply
-
-Edit `k8s/debug-pod-privileged.yaml` to fill in the mandatory annotations:
+### Step 1 — Open the session (if not already open)
 
 ```bash
-# Either edit the YAML directly, or patch inline:
-kubectl apply -f k8s/debug-pod-privileged.yaml \
-  --dry-run=client  # validate first
-
-# Pin to the node under investigation (replace with actual hostname):
-# Uncomment nodeSelector in the manifest, or use:
-kubectl apply -f - <<EOF
-# ... (copy manifest, set nodeSelector: kubernetes.io/hostname: <node>)
-EOF
+scripts/incident-session.sh --env <env> start --incident <id> --ttl 2h \
+    [--grant <incident-namespace>]
 ```
 
-Or use `kubectl debug` for a faster, ephemeral alternative (K8s ≥ 1.23):
+Run it with your own admin credentials: it refuses ServiceAccounts, and
+records your username on every object it creates. The operator's
+cluster-admin grant expires at `--ttl` (at most 4 hours).
+
+### Step 2 — Open the console and a node shell
 
 ```bash
-# Ephemeral container on a running pod (no manifest needed):
-kubectl debug -it <pod-name> -n <namespace> \
-  --image=ghcr.io/manujacks/production-debug:latest \
-  --target=<container-name>
-
-# Node-level debug pod (mounts host filesystem at /host):
-kubectl debug node/<node-name> -it \
-  --image=ghcr.io/manujacks/production-debug:latest
+scripts/incident-session.sh console
 ```
 
-### Step 3 — Execute Diagnostics
+In the console:
 
 ```bash
-kubectl exec -it -n debug-system production-debug-privileged -- bash
+node-shell <node>                                   # interactive root shell (chroot /host)
+node-shell <node> -- systemctl restart containerd   # one command
+node-shell <node> -- tee /etc/x < local-file        # write a file on the node from the console
 ```
 
-Inside the container, tools that require elevated capabilities:
+Each call creates one privileged pod pinned to `<node>`: host PID, IPC and
+network namespaces, the node's root filesystem at `/host`, no ServiceAccount
+token, an image pinned by digest, a 1-hour deadline. It is deleted when the
+shell or command ends. The admission policy `production-debug-operator-pods`
+refuses any pod in `debug-operator` that is not this shape.
+
+### Step 3 — Diagnose and fix
+
+The node's own tools work inside the shell (`crictl`, `systemctl`,
+`journalctl`, `iptables`, `ipvsadm`, `nsenter`). The session log for each
+node shell, `node-shell-<node>-<time>.log`, records everything shown on
+screen, both ways. The node's shell history is not written.
+
+### Step 4 — Close the session and keep the evidence
 
 ```bash
-# iptables: view kube-proxy rules (iptables-mode clusters)
-iptables -t nat -L KUBE-SERVICES -n --line-numbers
-
-# ipvsadm: view IPVS forwarding table (ipvs-mode clusters)
-ipvsadm -Ln
-
-# tshark: dissect live traffic on eth0
-tshark -i eth0 -f "port 443" -Y "http2" -a duration:30
-
-# ngrep: pattern-match on live traffic
-ngrep -d eth0 -q "GET|POST" "port 80"
-
-# ethtool: NIC statistics and driver info
-ethtool eth0
-ethtool -S eth0   # per-queue statistics
-
-# nsenter: enter pod's network namespace by PID
-# 1. Find the PID of a container process on the node:
-crictl ps | grep <pod-name>
-crictl inspect <container-id> | jq '.info.pid'
-# 2. Enter its network namespace:
-nsenter --target <PID> --net -- ip addr
-nsenter --target <PID> --net -- ss -tnp
-nsenter --target <PID> --net -- iptables -L
-
-# crictl: inspect containers via CRI (bypasses the K8s API)
-crictl ps
-crictl inspect <container-id>
-crictl logs <container-id>
-crictl pods
+scripts/incident-session.sh close --out <dir>
 ```
 
-### Step 4 — Capture Evidence
+This bundles the operator's bash history, session log and node-shell logs
+with the AI's debug log and diagnoses, verifies the bundle locally, and only
+then removes the pods and grants. Close before the session's deadline:
+`scripts/incident-session.sh status` shows it.
 
-Before exiting, always bundle diagnostics:
-
-```bash
-/usr/local/bin/incident_bundle.sh
-# Bundle is written to /tmp/incident-bundle/
-# Copy it out before the pod is deleted:
-kubectl cp debug-system/production-debug-privileged:/tmp/incident-bundle ./incident-evidence-$(date +%Y%m%d-%H%M%S)
-```
-
-### Step 5 — Mandatory Cleanup
-
-```bash
-# Delete the privileged pod immediately after the incident
-kubectl delete pod -n debug-system production-debug-privileged
-
-# Verify removal
-kubectl get pods -n debug-system
-```
-
-> [!CAUTION]
-> **Never leave the privileged pod running.** Set a calendar reminder for 2 hours if you are likely to be distracted. The `restartPolicy: Never` prevents automatic recreation, but the pod object persists until deleted.
+> [!WARNING]
+> `kubectl debug node/<node>` is not used: it creates an unlabelled pod with a
+> mutable image tag that the operator-pod policy would refuse in
+> `debug-operator`, and that nothing deletes afterwards.
 
 ---
 
@@ -204,21 +149,19 @@ docker run --rm -it \
 
 ## Capability Reference
 
-| Capability | Standard Pod | Privileged Pod | What it enables |
-|---|:---:|:---:|---|
-| `NET_RAW` | ✅ | ✅ | tcpdump, tshark (non-promisc), ping |
-| `SYS_PTRACE` | ✅ | ✅ | strace, nsenter (process NS) |
-| `NET_ADMIN` | ❌ | ✅ | iptables, ipvsadm, ethtool writes, tshark promisc |
-| `SYS_ADMIN` | ❌ | ✅ | nsenter --mount, overlay FS inspection |
-| `hostPID` | ❌ | ✅ | nsenter by PID, crictl via host process tree |
-| CRI socket | ❌ | ✅ (volume) | crictl ps/inspect/logs |
+| Capability | Standard / MCP pod | Operator console | Node shell | What it enables |
+|---|:---:|:---:|:---:|---|
+| Any Linux capability | ❌ (all dropped) | ❌ (all dropped) | ✅ (privileged) | iptables, tcpdump, nsenter, … |
+| `hostPID` / `hostIPC` / `hostNetwork` | ❌ | ❌ | ✅ | nsenter by PID, host network view |
+| Node root filesystem | ❌ | ❌ | ✅ (`/host`, chroot) | containerd, kubelet and system files; `systemctl` |
+| Kubernetes API | read-only grants (ADR 008/009) | cluster-admin for the session | none (no token) | |
 
 ---
 
 ## Post-Incident Requirements
 
-1. **Close the ticket** with a summary of what was accessed and why escalation was needed.
-2. **Attach the incident bundle** from Step 4 to the ticket.
+1. **Close the session** with `scripts/incident-session.sh close --out <dir>` and attach the bundle to the ticket.
+2. **Summarise what was accessed and why** in the ticket; the bundle's `session.json` records who opened and closed the session.
 3. **File a blameless post-mortem** if the incident was Sev1/Sev2 (see `docs/procedures/INCIDENT_EVIDENCE_TEMPLATE.md`).
-4. **Confirm pod deletion** in the ticket comments with `kubectl get pods -n debug-system` output.
-5. **Consider an ADR update** if a new tool or capability requirement was discovered that should be pre-approved for future incidents.
+4. **Confirm the session ended** in the ticket with `scripts/incident-session.sh status` output.
+5. **Consider an ADR update** if a new tool or capability requirement was discovered.

@@ -209,6 +209,53 @@ def test_other_cluster_bindings_are_never_touched(reaper):
     assert reaper.deletes() == []
 
 
+def test_expired_operator_grant_is_reaped(reaper):
+    result = reaper(
+        [],
+        cluster_rows=[
+            ("-", "prod-debug-operator", "cluster-admin", ts(-timedelta(minutes=1)))
+        ],
+    )
+    assert result.returncode == 0, result.stderr
+    assert reaper.deletes() == [
+        "delete clusterrolebinding prod-debug-operator --wait=false"
+    ]
+
+
+def test_current_operator_grant_is_kept(reaper):
+    result = reaper(
+        [],
+        cluster_rows=[
+            ("-", "prod-debug-operator", "cluster-admin", ts(timedelta(hours=1)))
+        ],
+    )
+    assert result.returncode == 0
+    assert reaper.deletes() == []
+    assert "kept=1" in result.stdout
+
+
+def test_operator_grant_without_expiry_is_reaped(reaper):
+    result = reaper(
+        [], cluster_rows=[("-", "prod-debug-operator", "cluster-admin", "")]
+    )
+    assert result.returncode == 0
+    assert "no valid production-debug/expires-at" in result.stdout
+
+
+def test_other_cluster_admin_bindings_are_never_considered(reaper):
+    result = reaper(
+        [],
+        cluster_rows=[
+            ("-", "cluster-admin", "cluster-admin", ""),
+            ("-", "kubeadm:cluster-admins", "cluster-admin", ""),
+            ("-", "prod-debug-operator", "view", ""),
+        ],
+    )
+    assert result.returncode == 0
+    assert reaper.deletes() == []
+    assert "kept=0 reaped=0" in result.stdout
+
+
 def test_failed_cluster_listing_fails_the_run(reaper):
     assert reaper([], FAKE_CRB_FAIL="1").returncode != 0
 
@@ -263,7 +310,7 @@ def test_reaper_can_only_list_and_delete_debug_bindings():
         {
             "apiGroups": ["rbac.authorization.k8s.io"],
             "resources": ["clusterrolebindings"],
-            "resourceNames": ["prod-debug-breakglass"],
+            "resourceNames": ["prod-debug-breakglass", "prod-debug-operator"],
             "verbs": ["delete"],
         },
     ]

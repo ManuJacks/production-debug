@@ -209,6 +209,32 @@ namespace. The grant is standing because it can read nothing but the
 inspector's own fixed output: true/false flags and a CA certificate digest. A
 deny-all NetworkPolicy covers the namespace.
 
+### 3.7 Incident sessions: the AI's pod and the operator's pod (ADR 010)
+
+An incident session is one incident ID and two pods, opened by
+`scripts/incident-session.sh start` with a person's admin credentials:
+
+- **The MCP pod** (`debug-system/prod-debug-mcp`) runs the MCP server as
+  `prod-debug-sa`, with exactly the grants above. The server refuses every
+  tool call until `PRODUCTION_DEBUG_INCIDENT_ID` is set, logs each call
+  (redacted, outcome fields only) and can record its diagnosis to its own
+  output directory. It cannot reach the operator pod.
+- **The operator pod** (`debug-operator/prod-debug-operator`) is the human's
+  console. It is itself unprivileged. For the session it holds a token bound
+  by the ClusterRoleBinding `prod-debug-operator` to `cluster-admin`, which
+  expires within 4 hours and which the grant reaper deletes. `node-shell`
+  creates one privileged pod per call, pinned to a node, without a token,
+  deleted on exit.
+
+Two further admission policies hold the shape whoever creates the objects:
+`production-debug-operator-access` (rules O1 to O3: only that binding, only
+`cluster-admin`, only by a person, with a ticket and expiry, never updated;
+node shells never bound) and `production-debug-operator-pods` (rules P1 to
+P4: only consoles and node shells in `debug-operator`, with the shapes above;
+no ephemeral containers). `scripts/test-operator-guard.sh` proves them with 44
+live cases, including that `prod-debug-sa` cannot `exec`, `attach`, create
+pods or create tokens in `debug-operator`.
+
 ## 4. Threats and controls
 
 | Threat | Control |
@@ -229,6 +255,11 @@ deny-all NetworkPolicy covers the namespace.
 | Break-glass left open or quietly extended | Rule 6 (≤1 h expiry), Rule 7 (no updates), grant reaper |
 | Break-glass self-approved | Rule 6 and the script compare the approver with the requesting username (a record, not proof: section 7, item 8) |
 | Inspector grant used to read other workloads' logs | Inspector alone in `debug-inspector`; Rule 3 exception limited to that Role in that namespace (contract test, live case) |
+| AI works without an incident, or chooses its own | MCP tools refuse without `PRODUCTION_DEBUG_INCIDENT_ID`, read only from the server's environment; `incident-session.sh start` refuses without an ID (ADR 010) |
+| AI identity reaches the operator's console or its cluster-admin token | No `exec`, `attach`, pod or token creation for `prod-debug-sa` anywhere (live `can-i` cases); the operator pod reads the MCP log, never the reverse |
+| Operator grant created by automation, extended, or left open | Rule O1 (a person, ticket, ≤4 h), Rule O2 (no updates), grant reaper, pod deadline |
+| Privileged pods in the operator namespace beyond node shells | Rules P1 to P4: consoles unprivileged; node shells tokenless, digest-pinned, node-pinned, ≤1 h; no ephemeral containers |
+| Node-shell identity given API access | Rule O3: it is never bound to any role |
 
 ## 5. Defect found during verification: `can-i` false assurance
 
@@ -347,7 +378,8 @@ throwaway cluster; not yet on the HA lab):
    `activeDeadlineSeconds: 3600`, so a forgotten pod and its mounted
    ServiceAccount token stop after 1 hour; a test enforces it. Longer
    incidents recreate the pod. Remaining limit: the RBAC grant itself still
-   lasts until `revoke` (item 2), and the privileged variant is unchanged.
+   lasts until `revoke` (item 2). The standing privileged variant was
+   removed in ADR 010; node-level work goes through `node-shell`.
 7. **Breaking CLI change.** `grant` requires `--env` since this change. The
    v0.2.0 form (`grant <ns>`) is refused.
 8. **Break-glass approval is a record, not proof (ADR 009).** The admission
@@ -366,6 +398,19 @@ throwaway cluster; not yet on the HA lab):
     `worker-inspector.yaml`. Nothing stops a workload being deployed there
     from outside this repository.
 
+11. **The operator pod holds cluster-admin during a session (ADR 010).**
+    Anyone who can `exec` into it can use that token; only cluster
+    administrators can. It loses its permissions when the binding expires or
+    is revoked. The operator identity can also delete the admission policies,
+    as any cluster-admin can.
+12. **Operator sessions need no second approver (ADR 010).** The operator is
+    already an administrator. With a shared lab admin certificate, the
+    recorded requester is a credential, not a person; production should use
+    OIDC users, and may add an approver requirement to rule O1.
+13. **`debug-operator` runs Pod Security `privileged`.** Node shells need it.
+    Admission rules P1 to P4 are what limit the namespace; Pod Security warns
+    and audits at `restricted`.
+
 ## 8. Change history
 
 | Date | Change | Reference |
@@ -378,3 +423,4 @@ throwaway cluster; not yet on the HA lab):
 | 2026-11-27 | Debug pod self-expiry (`activeDeadlineSeconds: 3600`) | PR #17 |
 | 2026-11-27 | Grant expiry: `--ttl`, admission Rules 4 and 5, grant reaper CronJob | PR #18 |
 | 2026-12-03 | Lab `*` allowlist, multi-namespace grants, lab break-glass (Rules 6 and 7, gate policy), worker inspector in `debug-inspector` with a standing read grant; 45 live cases | ADR 009 |
+| 2026-12-04 | Incident sessions: MCP pod and operator pod, incident-gated MCP tools with a debug log and `record_diagnosis`, operator grant (rules O1 to O3), operator pod policy (P1 to P4), `node-shell`, privileged variant removed; 44 live cases | ADR 010 |

@@ -12,6 +12,8 @@
 
 It provides an ephemeral, least-privilege diagnostic pod, a read-only evidence collector, a sanitized and verifiable incident bundle, and an MCP server that lets an AI assistant investigate under the same read-only identity. Remediation stays with a human operator using separate credentials.
 
+During an incident, both sides run as an [incident session](#incident-sessions): one incident ID, an MCP pod where the AI investigates read-only, and an operator pod where the human has the full toolkit, cluster-admin for the session only, and root on any node through `node-shell`. The operator watches the AI's tool calls live, and when the incident closes, both sides' records go into one verified bundle.
+
 ---
 
 ## See it work
@@ -93,6 +95,8 @@ Two independent controls stop the AI from changing the cluster:
 1. **Tool design.** The MCP server exposes four Kubernetes tools. All of them run through one function that refuses any `kubectl` verb other than `get`, `describe` and `logs`, and every argument is validated against Kubernetes naming rules before it reaches `kubectl`.
 2. **Identity.** The MCP server runs inside the diagnostic pod under a ServiceAccount that has no write permissions. Even a tool bug could not mutate anything.
 
+In an [incident session](#incident-sessions) the same holds, and a third control is added: the server refuses every tool call until it has been started for an incident, and it logs every call.
+
 ---
 
 ## Security model
@@ -112,6 +116,11 @@ Every row below is enforced in code and covered by a test or a demo check. Anyth
 | Bundle archives with path traversal, absolute paths, links or oversized payloads are rejected | `production_debug/bundle_verifier.py` | `tests/test_mcp_and_security.py`, `tests/test_demo_contract.py` |
 | Incident records are drafted only from a verified bundle, contain only source-quoted facts (no inferred root cause), and derive severity from impact × urgency | `production_debug/incident_record.py` ([ADR 007](docs/adr/007-incident-records-from-verified-evidence.md)) | `tests/test_incident_record.py` |
 | Scenario and demo scripts refuse to act without naming the exact target | Typed `<context>/<namespace>` confirmation | `tests/test_scenario_runner.py`, `tests/test_demo_contract.py` |
+| MCP tools refuse to run without an incident ID, which no tool can set; every call is logged, redacted | `incident_tool` in `mcp/server.py` ([ADR 010](docs/adr/010-incident-sessions-mcp-pod-and-operator-pod.md)) | `tests/test_mcp_incident_session.py` |
+| The operator's cluster-admin grant exists only for an incident, at most 4 h, created by a person, never extended | `production-debug-operator-access` admission policy; grant reaper | `scripts/test-operator-guard.sh` (live), `tests/test_grant_reaper.py` |
+| Only consoles and node shells of a fixed shape run in `debug-operator`; node shells have no token, a pinned image and node, and end within 1 h | `production-debug-operator-pods` admission policy | `scripts/test-operator-guard.sh` (live), `tests/test_incident_session.py` |
+| The AI's identity cannot `exec`, `attach`, create pods or create tokens in the operator's namespace | RBAC: `prod-debug-sa` holds read verbs only | `scripts/test-operator-guard.sh` (`can-i` cases), `tests/test_incident_session.py` |
+| An incident session ends only after its bundle verifies locally | `scripts/incident-session.sh close` | `tests/test_incident_session.py` |
 
 ### Limitations
 
@@ -119,8 +128,9 @@ Every row below is enforced in code and covered by a test or a demo check. Anyth
 - **Logs are evidence and may contain sensitive data.** `pods/log` access is required to diagnose most incidents.
 - **Bundles are verified, not tamper-proof.** The SHA-256 fingerprint detects accidental change; it is not a signature.
 - **Access is layered, allowlisted and temporary.** The general-purpose manifests in `k8s/` and `gitops/` grant no workload access by default. An operator binds workload metadata (`prod-debug-reader`) into one incident namespace, and container logs (`prod-debug-log-reader`) only with an explicit `--logs`. Only namespaces listed in the environment's allowlist (`access/<env>.namespaces`, [ADR 008](docs/adr/008-allowlisted-just-in-time-diagnostic-access.md)) can be granted. Node and namespace objects are the only standing cluster-wide read, so node pressure can be triaged first. The API server enforces the boundary too: the `production-debug-access-guard` ValidatingAdmissionPolicy admits production-debug RoleBindings only in namespaces the platform labelled `production-debug/diagnosable=true`, never binds the workload or log layers cluster-wide, and never lets the identity be bound to any other role ([guide](docs/security/admission-policy-guide.md)). A cluster-admin can still remove the policy. In the lab only, any labelled namespace can be granted, several at once, and a one-hour, approved break-glass grant reaches every namespace including `kube-system` (metadata only, no logs) ([ADR 009](docs/adr/009-any-namespace-on-demand-and-lab-breakglass.md)).
-- **The privileged variant (`k8s/debug-pod-privileged.yaml`) is not part of the tested security model.** Its added capabilities are not effective for a non-root user without further configuration, and it has not been validated.
-- **Only the four Kubernetes MCP tools are covered by the read-only guarantee.** `generate_incident_bundle` writes local files and is annotated `readOnlyHint=false`; the DNS, Azure identity and packet-capture tools are outside the demo.
+- **Node access is a human's, during an incident session.** There is no standing privileged pod (the former `k8s/debug-pod-privileged.yaml` was removed in [ADR 010](docs/adr/010-incident-sessions-mcp-pod-and-operator-pod.md)). The operator pod holds cluster-admin for the session; anyone who can `exec` into it can use that, and only cluster administrators can. In the lab, the "person" who opens a session is whoever holds the shared admin certificate.
+- **Only the four Kubernetes MCP tools are covered by the read-only guarantee.** `generate_incident_bundle` and `record_diagnosis` write local files and are annotated `readOnlyHint=false`; the DNS, Azure identity and packet-capture tools are outside the demo.
+- **The MCP debug log is a record, not an audit trail.** It is redacted and holds outcome fields only, but it is a file in the MCP pod: not signed and not tamper-proof. The API server's audit log remains the authoritative record of what the identity did.
 - **The network trace tool is read-only with respect to system and infrastructure state, but performs active local observation.** It may consume bounded process/CPU resources, create a transient capture socket, and expose packet metadata visible to the diagnostic identity. It captures in non-promiscuous mode (`tcpdump -p`), and does not persist captures, change interface configuration, intentionally transmit packets, or modify Kubernetes/cloud resources. It requires `tcpdump` and suitable capabilities and may fail in the default restricted pod.
 
 ### Supply chain
@@ -145,7 +155,7 @@ production-debug/
 ├── docker/                 # Diagnostic container image (non-root)
 ├── mcp/                    # MCP server (read-only Kubernetes tools + diagnostics)
 ├── production_debug/       # Sanitizer and bundle verifier
-├── scripts/                # Evidence collection, bundling, preflight, KPI tooling
+├── scripts/                # Incident sessions, node-shell, evidence collection, bundling, preflight, KPI tooling
 ├── scenarios/              # Synthetic Kubernetes failure manifests
 ├── k8s/  gitops/           # General-purpose deployment manifests (Kustomize / Flux)
 ├── vm/  dev-lab/           # VM launchers and local practice environments
@@ -165,7 +175,8 @@ The container packages a collection of infrastructure troubleshooting tools, inc
 | kubectx / kubens | Context and namespace navigation |
 | kubectl-neat | Cleaner Kubernetes resource output |
 | kubectl-tree | Resource ownership visualization |
-| tmux | Persistent multi-pane diagnostic workspace |
+| tmux | Persistent multi-pane diagnostic workspace (`k8s-debug-tmux`); in an incident session one pane follows the AI's MCP debug log |
+| node-shell | Root shell or one command on a node, through a short-lived pinned pod (operator console only) |
 | tcpdump / iproute2 / conntrack | Network and connection inspection |
 | dig / nslookup / curl | DNS, HTTP and connectivity investigation |
 | Azure CLI | Azure resource and network diagnostics |
@@ -546,7 +557,9 @@ For hosts without Docker or Podman:
 
 ### Run the MCP server locally
 
-The MCP server also runs outside the diagnostic pod, for trying it out or connecting it to a local MCP client. It speaks MCP over stdio and needs no environment variables to start. Each tool reports a clear error when what it needs is missing, such as `kubectl` or cluster access.
+The MCP server also runs outside the diagnostic pod, for trying it out or connecting it to a local MCP client. It speaks MCP over stdio and needs no environment variables to start, so registries and sandboxes can list its tools. **Its tools refuse to run until `PRODUCTION_DEBUG_INCIDENT_ID` names the incident** you are working on (letters, digits, `.`, `_`, `-`, at most 63 characters): every call is recorded against it. Each tool also reports a clear error when what it needs is missing, such as `kubectl` or cluster access.
+
+For a real incident, run it in an [incident session](#incident-sessions) instead, where it runs inside the cluster as the read-only identity.
 
 Install it into a virtual environment (Python 3.12 or later):
 
@@ -578,11 +591,14 @@ To add it to an MCP client, for example Claude Desktop or Claude Code (`.mcp.jso
   "mcpServers": {
     "production-debug": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/ManuJacks/production-debug.git", "production-debug-mcp"]
+      "args": ["--from", "git+https://github.com/ManuJacks/production-debug.git", "production-debug-mcp"],
+      "env": {"PRODUCTION_DEBUG_INCIDENT_ID": "SIM-20261204-01"}
     }
   }
 }
 ```
+
+Every tool call writes one redacted JSON line (incident, tool, arguments, outcome, duration) to stderr, and to the file named by `PRODUCTION_DEBUG_MCP_LOG` if set. `record_diagnosis` appends the AI's conclusion to `diagnoses.jsonl` in `PRODUCTION_DEBUG_DIAGNOSIS_DIR` (default `/tmp/incident-bundle/mcp`).
 
 The Kubernetes tools use the current kubeconfig context, or the one named in `PRODUCTION_DEBUG_KUBE_CONTEXT`; point them at a context with read-only access. The optional `JENKINS_USER`/`JENKINS_TOKEN` (or `JENKINS_CREDENTIALS_FILE`) and Azure Workload Identity variables enable the Jenkins and Azure tools; leave them unset if you don't use those tools.
 
@@ -605,6 +621,48 @@ See [dev-lab/MULTIPASS_PRACTICE_GUIDE.md](dev-lab/MULTIPASS_PRACTICE_GUIDE.md) f
 ---
 
 ## Incident response and evidence collection
+
+### Incident sessions
+
+An incident session ([ADR 010](docs/adr/010-incident-sessions-mcp-pod-and-operator-pod.md)) is how the AI and the human work one incident together, each with the access their role needs:
+
+```mermaid
+flowchart LR
+  subgraph sys["debug-system"]
+    mcp["prod-debug-mcp<br/>MCP server as prod-debug-sa<br/>read-only · incident-gated"]
+  end
+  subgraph op["debug-operator"]
+    con["prod-debug-operator<br/>full toolkit · cluster-admin<br/>for the session (≤ 4 h)"]
+    ns["node-shell pod<br/>per call · pinned to a node<br/>no token · deleted on exit"]
+  end
+  ai["AI assistant"] -- "kubectl exec -i (stdio)" --> mcp
+  human["operator"] -- "kubectl exec -it" --> con
+  con -- "kubectl logs -f<br/>(AI's tool calls, live)" --> mcp
+  con -- "creates" --> ns
+  ns -- "chroot /host" --> node[("node")]
+  con -- "close: one verified bundle" --> bundle["history · session log · node-shell logs<br/>+ MCP debug log · diagnoses"]
+```
+
+Requirements: the manifests applied (`kubectl apply -k gitops/clusters/<env>`), a toolkit image 0.3.0 or later, and your own admin credentials.
+
+```bash
+# Open: refuses without an incident ID, or as a ServiceAccount.
+scripts/incident-session.sh --env lab start --incident SIM-20261204-01 --ttl 2h \
+    --grant kif-jenkins-throwaway [--logs] \
+    [--jenkins-credentials ~/.config/jenkins-reader] [--trusted-ca ./ca.crt]
+
+scripts/incident-session.sh mcp-config   # .mcp.json for your MCP client
+scripts/incident-session.sh console      # your tmux workspace in the operator pod
+scripts/incident-session.sh status
+
+# Close before the deadline: collect, verify locally, then remove everything.
+scripts/incident-session.sh close --out ./evidence
+```
+
+- **The AI** runs in `debug-system/prod-debug-mcp` as `prod-debug-sa`, with only the grants `start` made for this incident (`--grant` per namespace, or lab-only `--breakglass --approved-by <name>` cluster-wide). It can record its diagnosis with `record_diagnosis`; that is an opinion for you, not an action.
+- **You** work in `debug-operator/prod-debug-operator`. One tmux pane follows the AI's debug log, so you see each tool call and its diagnosis as it happens. Your console never depends on the AI's pod. `node-shell <node>` opens a root shell on any node, and `node-shell <node> -- <command>` runs one command there.
+- **The record:** every shell you open appends to one timestamped bash history; the logged shell pane and every node shell record what was on screen. `close` bundles those with the AI's debug log and diagnoses, with `session.json` (who opened and closed it), and verifies the archive twice, in the pod and locally, before ending the session. If the bundle does not verify, nothing is removed.
+- **Expiry:** the operator grant, both pods, and the AI's grants for the incident all end at `--ttl` (at most 4 h), even if nobody closes the session; the grant reaper removes the operator grant. Collect before then, because the pods' storage ends with them.
 
 ### Preflight checks
 
@@ -739,7 +797,7 @@ This project is an evolving engineering reference and diagnostic toolkit. Its cu
 
 - The general-purpose deployment in `k8s/` and `gitops/` can read node and namespace objects cluster-wide; workload access is granted per incident namespace. See [Security model](#security-model).
 - Bundle redaction is best-effort and does not replace manual review.
-- Session logs are not immutable or tamper-proof.
+- Session logs, bash history and the MCP debug log are not immutable or tamper-proof.
 - Azure identity configuration detection does not prove successful authentication.
 - Synthetic exercises model selected failure modes and do not reproduce every production condition.
 - Network diagnostics depend on the capabilities and policies of the target environment.
@@ -749,7 +807,7 @@ This project is an evolving engineering reference and diagnostic toolkit. Its cu
 
 - Signed incident bundles (today: SHA-256 fingerprint only).
 - Build-provenance attestation for published images.
-- Per-call audit logging for MCP tool invocations.
+- Signed or append-only storage for the MCP debug log and operator session records (today: files in the pods, collected into the bundle at close).
 - End-to-end coverage for scenarios beyond `01-crashloop`.
 
 ---
@@ -772,7 +830,8 @@ This project is an evolving engineering reference and diagnostic toolkit. Its cu
 - Worked examples for the demo: [PRB](docs/demo/records/PRB-example-crashloop-demo.md), [CHG](docs/demo/records/CHG-example-crashloop-demo.md)
 - [Tooling Outcome Template](docs/procedures/TOOLING_OUTCOME_TEMPLATE.md)
 - [Release Policy](docs/RELEASE_POLICY.md)
-- [Architecture Decision Records](docs/adr/)
+- [Architecture Decision Records](docs/adr/), including [ADR 010: incident sessions](docs/adr/010-incident-sessions-mcp-pod-and-operator-pod.md)
+- [Privilege escalation: node access through `node-shell`](docs/procedures/PRIVILEGE_ESCALATION.md)
 - [Privacy Policy](PRIVACY.md)
 
 ## License

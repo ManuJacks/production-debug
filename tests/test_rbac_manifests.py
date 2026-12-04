@@ -239,6 +239,33 @@ def test_revoke_removes_both_bindings_without_env(fake):
     assert fake.bindings() == []
 
 
+def test_grant_records_the_incident_ticket(fake):
+    result = fake("--env", "lab", "grant", "app-team-a", "--ticket", "SIM-20261204-01")
+    assert result.returncode == 0, result.stdout + result.stderr
+    annotations = fake.manifest("prod-debug-reader")["metadata"]["annotations"]
+    assert annotations["production-debug/ticket"] == "SIM-20261204-01"
+    assert "production-debug/expires-at" in annotations
+
+
+def test_grant_without_ticket_has_no_ticket_annotation(fake):
+    fake("--env", "lab", "grant", "app-team-a")
+    annotations = fake.manifest("prod-debug-reader")["metadata"]["annotations"]
+    assert "production-debug/ticket" not in annotations
+
+
+@pytest.mark.parametrize("ticket", ["-bad", "a b", "x;y", "a" * 64, 'a"b'])
+def test_grant_refuses_malformed_ticket(fake, ticket):
+    result = fake("--env", "lab", "grant", "app-team-a", "--ticket", ticket)
+    assert result.returncode == 2
+    assert fake.bindings() == []
+
+
+def test_grant_takes_no_approver(fake):
+    result = fake("--env", "lab", "grant", "app-team-a", "--approved-by", "someone")
+    assert result.returncode == 2
+    assert fake.bindings() == []
+
+
 def test_env_from_environment_variable(fake):
     result = fake("grant", "app-team-a", PROD_DEBUG_ENV="lab")
     assert result.returncode == 0, result.stdout + result.stderr
@@ -429,7 +456,7 @@ def test_breakglass_gate_matches_only_the_breakglass_binding_and_needs_its_param
 
 def test_breakglass_role_and_switch_ship_only_in_the_lab_overlay():
     lab = yaml.safe_load((ROOT / "gitops/clusters/lab/kustomization.yaml").read_text())
-    assert lab["resources"] == ["../../base", "breakglass.yaml"]
+    assert lab["resources"] == ["../../base", "breakglass.yaml", "mcp-egress.yaml"]
     prod = yaml.safe_load(
         (ROOT / "gitops/clusters/production/kustomization.yaml").read_text()
     )
@@ -659,7 +686,7 @@ def test_breakglass_refusals_create_nothing(fake, args, extra, message):
         ["breakglass-revoke", "app-team-a"],
         ["--env", "lab", "breakglass", "app-team-a"],
         ["breakglass-check", "--ticket", "x"],
-        ["--env", "lab", "grant", "app-team-a", "--ticket", "x"],
+        ["--env", "lab", "grant", "app-team-a", "--approved-by", "x"],
     ],
 )
 def test_breakglass_usage_errors(fake, args):

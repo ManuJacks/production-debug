@@ -4,6 +4,69 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+- Security: **incident sessions** ([ADR 010](docs/adr/010-incident-sessions-mcp-pod-and-operator-pod.md)).
+  `scripts/incident-session.sh start --incident <id>` opens one incident as
+  two pods: `debug-system/prod-debug-mcp`, the MCP server as the read-only
+  `prod-debug-sa`, and `debug-operator/prod-debug-operator`, the human's
+  console with the full toolkit and cluster-admin for the session only (5 m
+  to 4 h). It refuses without an incident ID and refuses ServiceAccounts:
+  a person with admin credentials opens a session. `mcp-config` prints the
+  MCP client configuration (`kubectl exec -i` into the MCP pod), `console`
+  opens the operator's tmux workspace, `status` shows the session, and
+  `close --out <dir>` bundles both sides' records, verifies the archive in the
+  pod and again locally, and only then removes the pods, the operator grant,
+  the AI's grants for the incident and break-glass for the incident; if
+  anything fails, nothing is removed. `abort` ends a session without
+  collecting. New `node-shell <node> [-- command]` in the operator console:
+  one privileged pod per call, pinned to the node, no token, digest-pinned
+  image, 1 h deadline, deleted on exit, with a screen log in the bundle.
+  New `k8s/incident-session.yaml` (also in `gitops/base/`): namespace
+  `debug-operator` (Pod Security `privileged`, warn and audit `restricted`),
+  ServiceAccounts `prod-debug-operator` and `prod-debug-node-shell`, and two
+  admission policies: `production-debug-operator-access` (O1 to O3: the
+  operator is bound only by `prod-debug-operator` to `cluster-admin`, by a
+  person, with the incident ticket and ≤4 h expiry, never updated; node
+  shells are never bound) and `production-debug-operator-pods` (P1 to P4:
+  only consoles and node shells of a fixed shape; no ephemeral containers).
+  New `scripts/test-operator-guard.sh`: 44 live cases, including `can-i`
+  checks that `prod-debug-sa` cannot `exec`, `attach`, create pods or create
+  tokens in `debug-operator`; CI runs it on kind. The grant reaper also
+  deletes the expired operator binding (it may delete `prod-debug-operator`,
+  and only when its role is `cluster-admin`). Lab overlay: new
+  `mcp-egress.yaml` lets the MCP pod reach the kubeadm API server (6443),
+  Jenkins (8080) and the registry (5443) on 10.97.0.1.
+- Security: **MCP tools refuse to run without an incident.**
+  `PRODUCTION_DEBUG_INCIDENT_ID` names it; no tool can set it. The server
+  still starts and lists its tools without it, so registries and sandboxes
+  can inspect it. Every call is written as one redacted JSON line (incident,
+  tool, arguments, outcome fields, duration) to stderr and to
+  `PRODUCTION_DEBUG_MCP_LOG` if set; files are created `0640` and never
+  through a symlink. Tool results carry `incident_id`. New tool
+  `record_diagnosis` appends the AI's summary, likely cause, evidence,
+  confidence and recommended actions to `diagnoses.jsonl`
+  (`readOnlyHint: false`, local file only). `generate_incident_bundle` names
+  the bundle for the session's incident and refuses any other. The fallback
+  stdio loop (without fastmcp) now dispatches through the same gated tools
+  instead of calling `*_impl` functions directly. `server.json` lists the new
+  variable. **Operator impact:** set `PRODUCTION_DEBUG_INCIDENT_ID` wherever
+  you run the server; the demo pod sets `DEMO-crashloop`.
+- Security: removed `k8s/debug-pod-privileged.yaml`. It ran as the AI's
+  diagnostic identity with `SYS_ADMIN`, `hostPID` and the CRI socket, outside
+  the tested model; node access is now `node-shell` in an incident session.
+  `docs/procedures/PRIVILEGE_ESCALATION.md` is rewritten for it, and its
+  capability table no longer claims the standard pod keeps `NET_RAW` and
+  `SYS_PTRACE`.
+- `grant-incident-access.sh grant` takes `--ticket <id>` and records it on
+  each binding (`production-debug/ticket`), so a session's grants can be
+  found and revoked at close.
+- Fixed: the triage workspace's logged shell (`k8s-debug-tmux`, pane 4)
+  exited at once in the published image, because `script` was called as
+  `script -f -q <file> bash`, which util-linux 2.38 rejects; no session log
+  was ever written. It now runs `script -f -q -c bash <file>`. In an incident
+  session's operator console, pane 3 follows the AI's MCP debug log.
+- The toolkit image links `node-shell`. Incident sessions need image 0.3.0 or
+  later.
+
 - Security: diagnostic access can now reach any namespace when an incident
   needs it, without standing access ([ADR 009](docs/adr/009-any-namespace-on-demand-and-lab-breakglass.md)).
   `grant-incident-access.sh` `grant`, `revoke` and `check` take several

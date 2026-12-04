@@ -4,8 +4,10 @@
 #   scripts/reap-expired-grants.sh [--dry-run]
 #
 # Looks at every RoleBinding to prod-debug-reader or prod-debug-log-reader in
-# the cluster, and at the break-glass ClusterRoleBinding to
-# prod-debug-breakglass-reader (ADR 009). Deletes each when its
+# the cluster, at the break-glass ClusterRoleBinding to
+# prod-debug-breakglass-reader (ADR 009), and at the incident operator's
+# ClusterRoleBinding prod-debug-operator to cluster-admin (ADR 010; no other
+# cluster-admin binding is ever considered). Deletes each when its
 # production-debug/expires-at annotation has passed, or when it has no valid
 # expiry (made before expiry existed, or by hand around the admission guard):
 # fail closed.
@@ -22,6 +24,10 @@ ROLES=" prod-debug-reader prod-debug-log-reader "
 NAMES=" prod-debug-reader prod-debug-log-reader "
 CLUSTER_ROLES=" prod-debug-breakglass-reader "
 CLUSTER_NAMES=" prod-debug-breakglass "
+# The operator grant is cluster-admin, a role many bindings use, so it is
+# matched by name and role together rather than by role alone.
+OPERATOR_BINDING="prod-debug-operator"
+OPERATOR_ROLE="cluster-admin"
 
 dry_run=no
 case "${1:-}" in
@@ -93,7 +99,11 @@ while IFS=$'\t' read -r ns name role expires; do
 done <<<"$list"
 while IFS=$'\t' read -r ns name role expires; do
     [ -n "$ns" ] || continue
-    consider "$CLUSTER_ROLES" "$CLUSTER_NAMES" - "$name" "$role" "$expires"
+    if [ "$name" = "$OPERATOR_BINDING" ] && [ "$role" = "$OPERATOR_ROLE" ]; then
+        consider " $OPERATOR_ROLE " " $OPERATOR_BINDING " - "$name" "$role" "$expires"
+    else
+        consider "$CLUSTER_ROLES" "$CLUSTER_NAMES" - "$name" "$role" "$expires"
+    fi
 done <<<"$cluster_list"
 
 echo "summary at $now: kept=$kept reaped=$reaped dry_run=$dry_run"

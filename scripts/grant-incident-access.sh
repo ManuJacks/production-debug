@@ -2,7 +2,7 @@
 # grant-incident-access.sh: give the production-debug ServiceAccount read-only
 # access to allowlisted incident namespaces, and take it away afterwards.
 #
-#   scripts/grant-incident-access.sh --env <env> grant <namespace>... [--logs] [--ttl 4h]
+#   scripts/grant-incident-access.sh --env <env> grant <namespace>... [--logs] [--ttl 4h] [--ticket <id>]
 #   scripts/grant-incident-access.sh revoke <namespace>...
 #   scripts/grant-incident-access.sh check  <namespace>...
 #
@@ -21,7 +21,10 @@
 #        --ttl (default 4h, 5m to 24h, as <n>m or <n>h) sets the
 #        production-debug/expires-at annotation, the admission guard requires
 #        it, and the prod-debug-grant-reaper CronJob deletes expired grants.
-#        Granting again replaces the bindings with a new expiry.
+#        Granting again replaces the bindings with a new expiry. --ticket
+#        records the incident on each binding (production-debug/ticket), so
+#        scripts/incident-session.sh can find and revoke them when the
+#        incident closes (ADR 010).
 # revoke removes both bindings. Never restricted by the allowlist.
 # check  reports what the ServiceAccount can do in each <namespace>, and when
 #        its grants expire.
@@ -57,7 +60,7 @@ APPROVER_ANNOTATION="production-debug/approved-by"
 SYSTEM_NAMESPACES=" $SA_NAMESPACE debug-inspector kube-system kube-public kube-node-lease "
 
 usage() {
-    echo "usage: $0 --env <env> grant <namespace>... [--logs] [--ttl <n>m|<n>h]" >&2
+    echo "usage: $0 --env <env> grant <namespace>... [--logs] [--ttl <n>m|<n>h] [--ticket <id>]" >&2
     echo "       $0 revoke|check <namespace>..." >&2
     echo "       $0 --env <env> breakglass --ticket <id> --approved-by <name> [--ttl <n>m|<n>h]" >&2
     echo "       $0 breakglass-revoke|breakglass-check" >&2
@@ -104,7 +107,12 @@ namespaces=("${args[@]:1}")
 
 case "$action" in
     grant)
-        [ "${#namespaces[@]}" -ge 1 ] && [ -z "$ticket$approver" ] || usage
+        [ "${#namespaces[@]}" -ge 1 ] && [ -z "$approver" ] || usage
+        if [ -n "$ticket" ]; then
+            # Also a label-safe incident ID, as incident-session.sh uses it.
+            [[ "$ticket" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$ ]] ||
+                refuse "'$ticket' is not a valid ticket: letters, digits and . _ - (at most 63)"
+        fi
         ;;
     revoke | check)
         [ "${#namespaces[@]}" -ge 1 ] && [ "$logs" = no ] && [ -z "$ticket$approver" ] || usage
@@ -197,7 +205,9 @@ CHECKS
 # The admission guard does not let an update change the expiry, so a grant
 # replaces the binding: delete, then create with labels and expiry in one go.
 bind() {
-    local binding="$1" role="$2"
+    local binding="$1" role="$2" ticket_annotation=""
+    # An empty line is harmless in the YAML; a set ticket adds one annotation.
+    [ -z "$ticket" ] || ticket_annotation="    ${TICKET_ANNOTATION}: \"${ticket}\""
     kubectl delete rolebinding "$binding" -n "$ns" --ignore-not-found >/dev/null
     kubectl create -f - <<YAML
 apiVersion: rbac.authorization.k8s.io/v1
@@ -210,6 +220,7 @@ metadata:
     production-debug/env: ${env_name}
   annotations:
     ${EXPIRES_ANNOTATION}: "${expires_at}"
+${ticket_annotation}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole

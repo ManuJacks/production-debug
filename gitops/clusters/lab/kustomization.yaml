@@ -1,4 +1,5 @@
-# Lab cluster: the shared base plus break-glass (ADR 009).
+# Lab cluster: the shared base plus break-glass (ADR 009) and the MCP pod's
+# lab egress to Jenkins, the registry and the kubeadm API server (ADR 010).
 #
 #   kubectl apply -k gitops/clusters/lab
 #
@@ -11,3 +12,4 @@ kind: Kustomization
 resources:
   - ../../base
   - breakglass.yaml
+  - mcp-egress.yaml

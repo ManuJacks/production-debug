@@ -16,9 +16,13 @@ This project does not provide authorization, immutable evidence storage, or comp
 
 ## Default versus elevated capabilities
 
-The standard pod runs as UID 10001, disables privilege escalation, uses RuntimeDefault seccomp, drops all Linux capabilities, and uses a read-only root filesystem. `/tmp` and `/tmp/incident-bundle` are the only writable locations. Packet capture and node/process inspection require the separately approved privileged overlay.
+The standard pod, the AI's MCP pod and the operator's console all run as UID 10001, disable privilege escalation, use RuntimeDefault seccomp, drop all Linux capabilities, and use a read-only root filesystem. `/tmp` and `/tmp/incident-bundle` are the only writable locations. Packet capture with elevated capabilities and node or process inspection are not available in any of them.
 
-`NET_ADMIN`, `NET_RAW`, and `SYS_PTRACE` are still meaningful privileges. They are retained in the default profile because the toolkit is intended to diagnose network and process failures, but the pod must not be treated as a low-trust workload. The privileged manifest adds host PID access, `SYS_ADMIN`, and a CRI socket only for an approved node-level investigation.
+Node-level work is a human operator's, in an incident session ([ADR 010](adr/010-incident-sessions-mcp-pod-and-operator-pod.md)): `node-shell <node>` creates one privileged pod per call, pinned to the node, without a ServiceAccount token, with a digest-pinned image, deleted when the shell ends. There is no standing privileged pod. The earlier privileged manifest ran as the AI's diagnostic identity and was removed.
+
+## Why the operator is not limited
+
+The operator in an incident session gets cluster-admin, for the session only (at most 4 hours). The operator is normally a cluster administrator already; restricting them during an incident slows recovery without protecting anything. What the design protects instead is the boundary between the AI and the human (separate pods, separate identities; the AI's identity cannot `exec`, create pods or create tokens anywhere) and the record of what each did (the AI's debug log and diagnoses, the operator's history and session logs, bundled and verified at close). Admission policies make the operator's grant expire, require that a person created it, and fix the shape of the pods in the operator namespace.
 
 ## Why access is granted per incident namespace
 

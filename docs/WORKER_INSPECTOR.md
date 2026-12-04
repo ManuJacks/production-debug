@@ -58,8 +58,10 @@ The digest is evidence only; it is not a secret.
    call `inspect_worker_registry_trust` for both worker nodes. The expected
    fault evidence is `ca_file_present: false` and
    `ca_reference_present: false`.
-5. Restore trust manually and repeat the inspector calls. Both values should
-   become `true`; the Jenkins recovery build is the end-to-end confirmation.
+5. Restore trust from the operator console of an incident session, with
+   `node-shell <node>` ([ADR 010](adr/010-incident-sessions-mcp-pod-and-operator-pod.md)),
+   and repeat the inspector calls. Both values should become `true`; the
+   Jenkins recovery build is the end-to-end confirmation.
 
 ## Rollout requirements
 

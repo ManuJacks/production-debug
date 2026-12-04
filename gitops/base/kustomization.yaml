@@ -7,6 +7,7 @@ resources:
   - grant-reaper.yaml
   - debug-pod.yaml
   - worker-inspector.yaml
+  - incident-session.yaml
   - network-policy.yaml
 
 images:

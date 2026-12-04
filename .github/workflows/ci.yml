@@ -200,6 +200,11 @@ jobs:
           kubectl apply -f gitops/clusters/lab/breakglass.yaml
           bash scripts/test-access-guard.sh kind-pd-e2e
 
+      - name: Incident-session policies guard the operator (live cases)
+        run: |
+          kubectl apply -f k8s/incident-session.yaml
+          bash scripts/test-operator-guard.sh kind-pd-e2e
+
       - name: Grant reaper removes expired grants (live)
         run: |
           kubectl apply -f k8s/grant-reaper.yaml
