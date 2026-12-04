@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+- Fix: `record_diagnosis` declares its four tool hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) as a dict literal in its decorator, like every other tool. The running server already advertised them, but source scanners that do not resolve names (M8ven, OpenAI's directory) graded the tool as having none. A test now reads each tool's decorator the same way and requires all four hints as booleans.
+
 ## [0.3.1] - 2026-12-04
 
 - Fix: `collect-audit-log` lost every audit event from a control-plane node whose `audit.log` contained NUL bytes, and still reported that node as read. A node that stops while the API server is writing leaves such runs. GNU grep then treats the whole file as binary and prints no lines. On the kubernetes-in-finance lab this hid two of three control planes: a session's bundle held 50 events instead of 226, and 4 of its 22 node-shell exec sessions. The node script now drops NUL bytes and reads the rest as text, and `summary.txt` gives each node's candidate line count, so an empty node shows. **Bundles made with 0.3.0 may be missing audit events**; `collect-audit-log <dir> <since>` from 0.3.1 can re-read a past window while the logs are still on the nodes. Tests now run the node script for real, against a file with NUL bytes.
