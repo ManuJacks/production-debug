@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-04
+
 - Security: **incident sessions** ([ADR 010](docs/adr/010-incident-sessions-mcp-pod-and-operator-pod.md)).
   `scripts/incident-session.sh start --incident <id>` opens one incident as
   two pods: `debug-system/prod-debug-mcp`, the MCP server as the read-only

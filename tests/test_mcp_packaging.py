@@ -55,3 +55,9 @@ def test_m8ven_block_points_at_the_listing():
     assert block["listing"] == "https://m8ven.ai/mcp/manujacks/production-debug"
     assert block["badge"] == "https://m8ven.ai/badge/mcp/manujacks/production-debug"
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", block["verifiedAt"])
+
+
+def test_package_version_matches_pyproject():
+    from production_debug import __version__
+
+    assert __version__ == PYPROJECT["project"]["version"]
