@@ -54,8 +54,27 @@ tmux split-window -h -t "${SESSION_NAME}:0" \
        sleep 5; \
      done'
 
-# 3. Split bottom from Pane 1 (Bottom-Left): Azure & Identity Audit
+# 3. Split bottom from Pane 1 (Bottom-Left). In an incident session's operator
+#    console (MCP_LOG_POD set, ADR 010) it follows the AI's MCP debug log: every
+#    tool call and recorded diagnosis, as it happens. It only reads the MCP
+#    pod's log; nothing here depends on the MCP pod being up, and it retries.
+#    Elsewhere: Azure & Identity Audit.
 tmux select-pane -t "${SESSION_NAME}:0.0"
+if [ -n "${MCP_LOG_POD:-}" ]; then
+# shellcheck disable=SC2016
+tmux split-window -v -t "${SESSION_NAME}:0.0" \
+    'echo "=== [PANE 3] AI (MCP) debug log: ${MCP_LOG_NAMESPACE:-debug-system}/${MCP_LOG_POD} ==="; \
+     while true; do \
+       kubectl logs -f --tail=200 -n "${MCP_LOG_NAMESPACE:-debug-system}" "$MCP_LOG_POD" -c mcp 2>/dev/null | \
+         jq -R -r --unbuffered "fromjson? // {raw: .} | \
+           if .raw then .raw \
+           elif .event == \"diagnosis\" then \"\(.ts) >>> AI DIAGNOSIS (\(.confidence)): \(.likely_cause)\n    summary: \(.summary)\n    recommends: \((.recommended_actions // []) | join(\"; \"))\" \
+           elif .event == \"tool_call\" then \"\(.ts) \(.tool) \(.args | tostring) -> \(.result.status // \"?\") \(.result | del(.status) | tostring) \(.duration_ms)ms\" \
+           else \"\(.ts) \(.event)\" end"; \
+       echo "--- MCP pod not running or log ended; retrying in 10s (your console does not depend on it) ---"; \
+       sleep 10; \
+     done'
+else
 # shellcheck disable=SC2016
 tmux split-window -v -t "${SESSION_NAME}:0.0" \
     'echo "=== [PANE 3] Azure Workload Identity / IMDS Audit ==="; \
@@ -68,13 +87,14 @@ tmux split-window -v -t "${SESSION_NAME}:0.0" \
        curl -s -m 2 -H Metadata:true "http://169.254.169.254/metadata/instance?api-version=2021-02-01" | jq . 2>/dev/null || \
        echo "IMDS not reachable or not running in Azure VM/AKS."; \
      fi; exec bash'
+fi
 
 # 4. Split bottom from Pane 2 (Bottom-Right): Primary Interactive Work Shell with Logging
 tmux select-pane -t "${SESSION_NAME}:0.2"
 tmux split-window -v -t "${SESSION_NAME}:0.2" \
     "echo '=== [PANE 4] Interactive Triage Terminal (Logged) ==='; \
      echo 'Logging session stdout/stderr to $SESSION_LOG'; \
-     exec script -f -q '$SESSION_LOG' bash"
+     exec script -f -q -c bash '$SESSION_LOG'"
 
 # Re-balance into clean 4-quadrant grid
 tmux select-layout -t "${SESSION_NAME}:0" tiled

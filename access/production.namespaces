@@ -2,3 +2,5 @@
 # Each entry needs an approved change naming the namespace, its owner and
 # why incident diagnostics there are required. Empty until then.
 context=REPLACE_WITH_PRODUCTION_CONTEXT
+# Never add "*" or breakglass= here: both are lab only (ADR 009), and a test
+# fails if either appears in this file.

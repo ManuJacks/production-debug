@@ -1,5 +1,10 @@
 # Lab: kubernetes-in-finance HA cluster (kubeadm, 3 control planes).
 # Tenant namespaces are owned by that repo: kubernetes/tenants/.
 context=kubernetes-admin@kubernetes
-app-team-a
-app-team-b
+# Any namespace the platform has labelled production-debug/diagnosable=true
+# may be granted (ADR 009). The label stays the approval; system namespaces
+# are still refused and reachable only through break-glass.
+*
+# Break-glass: 1-hour, cluster-wide (kube-system included) metadata read with
+# a ticket and a second approver. Lab only; never enable it in production.
+breakglass=enabled

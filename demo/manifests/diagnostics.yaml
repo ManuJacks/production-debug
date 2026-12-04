@@ -80,6 +80,9 @@ spec:
       image: __IMAGE__
       imagePullPolicy: IfNotPresent
       command: ["/bin/bash", "-c", "sleep infinity"]
+      env:
+        # The MCP server refuses every tool call without an incident (ADR 010).
+        - {name: PRODUCTION_DEBUG_INCIDENT_ID, value: DEMO-crashloop}
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true

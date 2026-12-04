@@ -60,14 +60,12 @@ def test_debug_pods_expire_on_their_own() -> None:
         assert 0 < deadline <= 3600, path
 
 
-def test_privileged_pod_is_explicitly_separate() -> None:
-    manifest = (PROJECT_ROOT / "k8s" / "debug-pod-privileged.yaml").read_text(
-        encoding="utf-8"
-    )
-    assert "hostPID: true" in manifest
-    assert "SYS_ADMIN" in manifest
-    assert "readOnlyRootFilesystem: true" in manifest
-    assert "image: ghcr.io/manujacks/production-debug:latest" not in manifest
+def test_standing_privileged_pod_is_gone() -> None:
+    # Node-level work goes through node-shell in an incident session (ADR 010):
+    # a privileged pod per call, pinned to one node, deleted on exit.
+    assert not (PROJECT_ROOT / "k8s" / "debug-pod-privileged.yaml").exists()
+    for path in (PROJECT_ROOT / "k8s").glob("*.yaml"):
+        assert "privileged: true" not in path.read_text(encoding="utf-8"), path
 
 
 def test_incident_preflight_local_only_succeeds() -> None:

@@ -1,0 +1,128 @@
+# Worker registry-trust inspector (docs/WORKER_INSPECTOR.md).
+#
+# It lives in its own namespace, debug-inspector, that holds nothing else. The
+# production-debug ServiceAccount has a standing, read-only grant here (pods and
+# pods/log) so the MCP tool inspect_worker_registry_trust can read the
+# inspector's evidence. Because the namespace holds only the inspector, that
+# grant cannot reach any other workload's logs (ADR 009). The admission guard
+# allows this one RoleBinding as the only exception to its Rule 3.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: debug-inspector
+  labels:
+    app.kubernetes.io/part-of: production-debug-toolkit
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prod-debug-worker-inspector
+  namespace: debug-inspector
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: prod-debug-worker-inspector
+  namespace: debug-inspector
+rules: []
+---
+# What the production-debug identity may read here: the inspector pods and
+# their logs. Nothing else runs in this namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: prod-debug-inspector-reader
+  namespace: debug-inspector
+  labels:
+    app.kubernetes.io/part-of: production-debug-toolkit
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["pods/log"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: prod-debug-inspector-reader
+  namespace: debug-inspector
+  labels:
+    app.kubernetes.io/part-of: production-debug-toolkit
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: prod-debug-inspector-reader
+subjects:
+- kind: ServiceAccount
+  name: prod-debug-sa
+  namespace: debug-system
+---
+# The inspector needs no network at all.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: prod-debug-worker-inspector-deny-all
+  namespace: debug-inspector
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: prod-debug-worker-inspector
+  namespace: debug-inspector
+  labels:
+    app.kubernetes.io/name: prod-debug-worker-inspector
+    app.kubernetes.io/part-of: production-debug
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prod-debug-worker-inspector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prod-debug-worker-inspector
+    spec:
+      serviceAccountName: prod-debug-worker-inspector
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: inspector
+        # OCI index digest for busybox:1.36.1; keep the tag for readability.
+        image: busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/sh", "-c"]
+        args:
+        - |
+          while true; do
+            HOSTS=/host/etc/containerd/certs.d/10.97.0.1:5443/hosts.toml
+            CA=/host/etc/containerd/certs.d/10.97.0.1:5443/ca.crt
+            if [ -f "$HOSTS" ]; then hosts=true; else hosts=false; fi
+            if [ -f "$CA" ]; then ca=true; else ca=false; fi
+            if grep -Eq '^[[:space:]]*ca[[:space:]]*=' "$HOSTS" 2>/dev/null; then ref=true; else ref=false; fi
+            if [ "$ca" = true ]; then hash=$(sha256sum "$CA" | cut -d' ' -f1); else hash=null; fi
+            printf '{"schema_version":1,"registry":"10.97.0.1:5443","hosts_config_present":%s,"ca_file_present":%s,"ca_reference_present":%s,"ca_sha256":"%s"}\n' "$hosts" "$ca" "$ref" "$hash"
+            sleep 30
+          done
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests: {cpu: 1m, memory: 8Mi}
+          limits: {cpu: 10m, memory: 16Mi}
+        volumeMounts:
+        - name: containerd-config
+          mountPath: /host/etc/containerd
+          readOnly: true
+      volumes:
+      - name: containerd-config
+        hostPath:
+          path: /etc/containerd
+          type: Directory

@@ -9,9 +9,11 @@
 # this test's Job only (CI passes the image it just built).
 #
 # Creates namespace pd-reaper-test with two grants: one expiring in 20 s and
-# one in an hour. Runs one Job from the CronJob and checks that it removed
-# the first and kept the second. Also checks the reaper's RBAC limits.
-# Removes everything it created on exit. Exit 0 pass, 1 fail, 2 misuse.
+# one in an hour, and a break-glass grant expiring in 20 s (setting the lab
+# switch ConfigMap if it is missing). Runs one Job from the CronJob and checks
+# that it removed the expired grants and kept the other. Also checks the
+# reaper's RBAC limits. Removes everything it created on exit. Exit 0 pass,
+# 1 fail, 2 misuse.
 set -euo pipefail
 
 NS="pd-reaper-test"
@@ -35,10 +37,18 @@ kubectl -n "$SYS" get cronjob prod-debug-grant-reaper >/dev/null || {
     exit 2
 }
 
+SWITCH="production-debug-breakglass"
+created_switch=no
+kubectl -n "$SYS" get configmap "$SWITCH" >/dev/null 2>&1 || created_switch=yes
+
 # shellcheck disable=SC2329  # invoked via trap
 cleanup() {
     kubectl -n "$SYS" delete job "$JOB" --ignore-not-found --wait=false >/dev/null 2>&1 || true
     kubectl delete namespace "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    kubectl delete clusterrolebinding prod-debug-breakglass --ignore-not-found >/dev/null 2>&1 || true
+    if [ "$created_switch" = yes ]; then
+        kubectl -n "$SYS" delete configmap "$SWITCH" --ignore-not-found >/dev/null 2>&1 || true
+    fi
 }
 trap cleanup EXIT
 
@@ -81,10 +91,34 @@ for verb in create update patch; do
     verify "may not $verb RoleBindings" can no "$verb" rolebindings -n "$NS"
 done
 verify "may not read Secrets" can no get secrets -n "$NS"
+verify "may list ClusterRoleBindings" can yes list clusterrolebindings
+verify "may delete prod-debug-breakglass" can yes delete clusterrolebinding/prod-debug-breakglass
+verify "may not delete other ClusterRoleBindings" can no delete clusterrolebinding/cluster-admin
 
 echo "Reaping"
 grant prod-debug-reader prod-debug-reader "$(at '+20 seconds')"
 grant prod-debug-log-reader prod-debug-log-reader "$(at '+1 hour')"
+[ "$created_switch" = no ] ||
+    kubectl -n "$SYS" create configmap "$SWITCH" --from-literal=enabled=true >/dev/null
+sleep 2
+kubectl create -f - >/dev/null <<YAML
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prod-debug-breakglass
+  annotations:
+    $EXPIRES: "$(at '+20 seconds')"
+    production-debug/ticket: "pd-reaper-test"
+    production-debug/approved-by: "pd-reaper-test-approver"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: prod-debug-breakglass-reader
+subjects:
+  - kind: ServiceAccount
+    name: prod-debug-sa
+    namespace: ${SYS}
+YAML
 sleep 25
 
 kubectl -n "$SYS" create job "$JOB" --from=cronjob/prod-debug-grant-reaper --dry-run=client -o json |
@@ -100,6 +134,8 @@ verify "reaper Job completed" \
 kubectl -n "$SYS" logs "job/$JOB" 2>/dev/null | sed 's/^/      /' || true
 verify "expired grant removed" missing prod-debug-reader
 verify "unexpired grant kept" exists prod-debug-log-reader
+verify "expired break-glass removed" \
+    bash -c '! kubectl get clusterrolebinding prod-debug-breakglass >/dev/null 2>&1'
 echo
 if [ "$failed" -eq 0 ]; then
     echo "grant reaper: all checks passed"

@@ -34,8 +34,8 @@ k8s-debug-tmux
 What you will see in real time:
 - **Pane 1 (Top-Left)**: K8s events / K9s TUI (falls back to standalone status if no cluster attached).
 - **Pane 2 (Top-Right)**: Continuous DNS & ping latency loop (probing `1.1.1.1` and `google.com`).
-- **Pane 3 (Bottom-Left)**: Azure Workload Identity & IMDS audit (checks reachability to `169.254.169.254`).
-- **Pane 4 (Bottom-Right)**: Your primary interactive terminal — all typing is **automatically logged** via `script` into `/tmp/incident-bundle/session-*.log`.
+- **Pane 3 (Bottom-Left)**: Azure Workload Identity & IMDS audit (checks reachability to `169.254.169.254`). In an incident session's operator console it follows the AI's MCP debug log instead ([ADR 010](../docs/adr/010-incident-sessions-mcp-pod-and-operator-pod.md)).
+- **Pane 4 (Bottom-Right)**: Your primary interactive terminal — all typing is **automatically logged** via `script` into `$INCIDENT_LOG_DIR/session-*.log` (default `/tmp/incident-bundle`). Before the fix in ADR 010, this pane exited at once in the published image, because `script` was called in a form util-linux 2.38 rejects; nothing was logged.
 
 **Tmux Navigation Cheat Sheet:**
 - `Ctrl+b` then `Arrow Key`: Move between quadrants.

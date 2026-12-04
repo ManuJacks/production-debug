@@ -305,7 +305,9 @@ ENV PRODUCTION_DEBUG_HOME=/app
 # Bundled incident diagnostic scripts
 COPY scripts/ /usr/local/bin/
 RUN chmod +x /usr/local/bin/*.sh && \
-    ln -s /usr/local/bin/launch-tmux-triage.sh /usr/local/bin/k8s-debug-tmux
+    ln -s /usr/local/bin/launch-tmux-triage.sh /usr/local/bin/k8s-debug-tmux && \
+    ln -s /usr/local/bin/node-shell.sh /usr/local/bin/node-shell && \
+    ln -s /usr/local/bin/collect-audit-log.sh /usr/local/bin/collect-audit-log
 
 # Container entrypoint
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh

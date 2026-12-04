@@ -1,21 +1,79 @@
+# Worker registry-trust inspector (docs/WORKER_INSPECTOR.md).
+#
+# It lives in its own namespace, debug-inspector, that holds nothing else. The
+# production-debug ServiceAccount has a standing, read-only grant here (pods and
+# pods/log) so the MCP tool inspect_worker_registry_trust can read the
+# inspector's evidence. Because the namespace holds only the inspector, that
+# grant cannot reach any other workload's logs (ADR 009). The admission guard
+# allows this one RoleBinding as the only exception to its Rule 3.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: debug-inspector
+  labels:
+    app.kubernetes.io/part-of: production-debug-toolkit
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: prod-debug-worker-inspector
-  namespace: debug-system
+  namespace: debug-inspector
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: prod-debug-worker-inspector
-  namespace: debug-system
+  namespace: debug-inspector
 rules: []
+---
+# What the production-debug identity may read here: the inspector pods and
+# their logs. Nothing else runs in this namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: prod-debug-inspector-reader
+  namespace: debug-inspector
+  labels:
+    app.kubernetes.io/part-of: production-debug-toolkit
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["pods/log"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: prod-debug-inspector-reader
+  namespace: debug-inspector
+  labels:
+    app.kubernetes.io/part-of: production-debug-toolkit
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: prod-debug-inspector-reader
+subjects:
+- kind: ServiceAccount
+  name: prod-debug-sa
+  namespace: debug-system
+---
+# The inspector needs no network at all.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: prod-debug-worker-inspector-deny-all
+  namespace: debug-inspector
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
 ---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
   name: prod-debug-worker-inspector
-  namespace: debug-system
+  namespace: debug-inspector
   labels:
     app.kubernetes.io/name: prod-debug-worker-inspector
     app.kubernetes.io/part-of: production-debug

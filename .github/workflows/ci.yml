@@ -169,7 +169,11 @@ jobs:
       - name: Deploy worker inspector security fixture
         run: |
           kubectl apply -f k8s/rbac.yaml -f k8s/worker-inspector.yaml
-          kubectl -n debug-system rollout status daemonset/prod-debug-worker-inspector --timeout=180s
+          kubectl -n debug-inspector rollout status daemonset/prod-debug-worker-inspector --timeout=180s
+          kubectl auth can-i get pods --subresource=log -n debug-inspector \
+            --as=system:serviceaccount:debug-system:prod-debug-sa | grep -qx yes
+          kubectl auth can-i get pods --subresource=log -n debug-system \
+            --as=system:serviceaccount:debug-system:prod-debug-sa | grep -qx no
 
       - name: Load image into kind
         run: kind load docker-image production-debug:ci --name pd-e2e
@@ -193,7 +197,13 @@ jobs:
       - name: Admission policy guards production-debug access (live cases)
         run: |
           kubectl apply -f k8s/rbac.yaml -f k8s/admission-policy.yaml
+          kubectl apply -f gitops/clusters/lab/breakglass.yaml
           bash scripts/test-access-guard.sh kind-pd-e2e
+
+      - name: Incident-session policies guard the operator (live cases)
+        run: |
+          kubectl apply -f k8s/incident-session.yaml
+          bash scripts/test-operator-guard.sh kind-pd-e2e
 
       - name: Grant reaper removes expired grants (live)
         run: |
