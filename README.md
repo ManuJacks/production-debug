@@ -821,6 +821,7 @@ This project is an evolving engineering reference and diagnostic toolkit. Its cu
 - [Field report: the demo surfaced a real cluster fault](docs/field-reports/2026-11-21-clock-drift.md)
 - [Postmortem: silent failures found by rehearsing incident sessions](docs/field-reports/2026-12-04-incident-session-rehearsal-postmortem.md)
 - [Service level objectives for the incident-session MCP server](docs/SLO.md)
+- [Incident timings and MTTR from incident-session bundles](docs/incident-timings.md)
 - [Implementation Guide](docs/IMPLEMENTATION_GUIDE.md)
 - [Operating Model](docs/OPERATING_MODEL.md)
 - [CLI Reference](docs/REFERENCE_CLI.md)

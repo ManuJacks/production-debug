@@ -9,6 +9,7 @@
 #   scripts/incident-session.sh mcp-config
 #   scripts/incident-session.sh console
 #   scripts/incident-session.sh close --out <dir>
+#       [--detected-at <time>] [--recovered-at <time>|now]
 #   scripts/incident-session.sh abort --incident <id>
 #
 # A session is one incident ID and two pods:
@@ -40,7 +41,12 @@
 #         grants for this incident, break-glass for this incident, and the
 #         session's Secret and ConfigMaps. If collection fails, nothing is
 #         removed. Close before the session's deadline: the pods' storage ends
-#         with them.
+#         with them. --detected-at (when the incident was detected: the
+#         alert, or the report) and --recovered-at (when service was
+#         restored; `now` is allowed) are recorded in the bundle's
+#         session.json, in UTC (2026-12-05T04:39:53Z). They are what
+#         incident timings and MTTR are measured from
+#         (docs/incident-timings.md).
 # abort   ends the session without collecting anything. Repeat the incident ID
 #         to confirm.
 #
@@ -80,7 +86,7 @@ OP_DIR="/tmp/incident-bundle/operator"
 OUT_DIR="/tmp/incident-bundle/out"
 
 usage() {
-    sed -n '3,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+    sed -n '3,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
@@ -104,11 +110,13 @@ approver=""
 jenkins_file=""
 ca_file=""
 out=""
+detected_at=""
+recovered_at=""
 started_at=""
 args=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --env | --incident | --ttl | --grant | --approved-by | --jenkins-credentials | --trusted-ca | --image | --out)
+        --env | --incident | --ttl | --grant | --approved-by | --jenkins-credentials | --trusted-ca | --image | --out | --detected-at | --recovered-at)
             [ "$#" -ge 2 ] || usage
             case "$1" in
                 --env) env_name="$2" ;;
@@ -120,6 +128,8 @@ while [ "$#" -gt 0 ]; do
                 --trusted-ca) ca_file="$2" ;;
                 --image) IMAGE="$2" ;;
                 --out) out="$2" ;;
+                --detected-at) detected_at="$2" ;;
+                --recovered-at) recovered_at="$2" ;;
             esac
             shift 2
             ;;
@@ -697,10 +707,36 @@ copy_mcp_file() {
             sh -c 'mkdir -p "$1/mcp" && cat > "$1/mcp/$2"' sh "$OP_DIR" "$name"
 }
 
+# An incident time from the command line, as Unix seconds. Refuses anything
+# but whole-second UTC (or `now` where allowed), and times in the future.
+incident_time() {
+    local flag="$1" value="$2" seconds
+    [[ "$value" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
+        refuse "$flag '$value' is not a UTC time like 2026-12-05T04:39:53Z"
+    seconds="$(date -u -d "$value" +%s 2>/dev/null)" ||
+        refuse "$flag '$value' is not a real time"
+    [ "$seconds" -le "$(($(date -u +%s) + 60))" ] ||
+        refuse "$flag '$value' is in the future"
+    echo "$seconds"
+}
+
+# Checks --detected-at and --recovered-at before close touches anything.
+check_incident_times() {
+    local detected recovered
+    [ "$recovered_at" = now ] && recovered_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    [ -z "$detected_at" ] || detected="$(incident_time --detected-at "$detected_at")"
+    [ -z "$recovered_at" ] || recovered="$(incident_time --recovered-at "$recovered_at")"
+    if [ -n "$detected_at" ] && [ -n "$recovered_at" ] && [ "$recovered" -lt "$detected" ]; then
+        refuse "--recovered-at $recovered_at is before --detected-at $detected_at"
+    fi
+    return 0
+}
+
 # shellcheck disable=SC2016
 close() {
     local closer notes="" bundle_out archive report local_archive name
     [ -n "$out" ] || refuse "close needs --out <dir> for the bundle"
+    check_incident_times
     whoami_person
     closer="$requester"
     incident="$(open_incident)"
@@ -738,6 +774,8 @@ close() {
   "opened_by": "$(kubectl get pod "$OP_POD" -n "$OP_NS" -o go-template="{{index .metadata.annotations \"$REQUESTER_ANNOTATION\"}}")",
   "closed_by": "$closer",
   "closed_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "detected_at": "$detected_at",
+  "recovered_at": "$recovered_at",
   "notes": "${notes# }"
 }
 EOF
@@ -782,6 +820,10 @@ abort() {
     echo "aborting: no evidence will be collected" >&2
     teardown
 }
+
+if [ "$action" != close ] && [ -n "$detected_at$recovered_at" ]; then
+    refuse "--detected-at and --recovered-at are for close"
+fi
 
 case "$action" in
     start) start ;;

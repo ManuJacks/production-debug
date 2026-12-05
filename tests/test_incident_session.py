@@ -542,6 +542,58 @@ def test_close_collects_verifies_then_ends_the_session(fake, archive):
     assert first_delete > bundle_call
 
 
+def test_close_records_detection_and_recovery_times(fake, archive):
+    result = fake(
+        "close",
+        "--out",
+        str(fake.tmp / "evidence"),
+        "--detected-at",
+        "2026-12-05T04:00:00Z",
+        "--recovered-at",
+        "now",
+        FAKE_OPEN="SIM-1",
+        FAKE_ARCHIVE=str(archive),
+        FAKE_ARCHIVE_NAME=archive.name,
+        PROD_DEBUG_PYTHON=os.environ.get("PYTHON", "python3"),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    session = json.loads(fake.stdin_files()[-1].read_text())
+    assert session["detected_at"] == "2026-12-05T04:00:00Z"
+    assert re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", session["recovered_at"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--detected-at", "2026-12-05"], "not a UTC time"),
+        (["--detected-at", "2026-02-30T00:00:00Z"], "not a real time"),
+        (["--recovered-at", "2099-01-01T00:00:00Z"], "in the future"),
+        (
+            [
+                "--detected-at",
+                "2026-12-05T04:00:00Z",
+                "--recovered-at",
+                "2026-12-05T03:00:00Z",
+            ],
+            "before --detected-at",
+        ),
+    ],
+)
+def test_close_refuses_bad_incident_times_before_touching_anything(fake, args, message):
+    result = fake("close", "--out", "b", *args, FAKE_OPEN="SIM-1")
+    assert result.returncode == 2
+    assert message in result.stderr
+    assert fake.calls() == []
+
+
+def test_incident_times_are_only_for_close(fake):
+    result = fake("status", "--recovered-at", "now")
+    assert result.returncode == 2
+    assert "are for close" in result.stderr
+
+
 def test_close_notes_an_unreadable_audit_log_and_still_closes(fake, archive):
     result = fake(
         "close",
