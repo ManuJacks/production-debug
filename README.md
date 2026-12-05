@@ -822,6 +822,7 @@ This project is an evolving engineering reference and diagnostic toolkit. Its cu
 - [Postmortem: silent failures found by rehearsing incident sessions](docs/field-reports/2026-12-04-incident-session-rehearsal-postmortem.md)
 - [Service level objectives for the incident-session MCP server](docs/SLO.md)
 - [Incident timings and MTTR from incident-session bundles](docs/incident-timings.md)
+- [Field report: the first timed rehearsal, and what MTTR shows](docs/field-reports/2026-12-05-timed-rehearsal-first-mttr.md)
 - [Implementation Guide](docs/IMPLEMENTATION_GUIDE.md)
 - [Operating Model](docs/OPERATING_MODEL.md)
 - [CLI Reference](docs/REFERENCE_CLI.md)

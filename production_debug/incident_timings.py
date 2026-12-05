@@ -186,6 +186,9 @@ def build_timeline(
             timeline.problems.append(f"{name} is negative: {end} is before {start}")
             continue
         timeline.durations[name] = seconds
+    completeness = session.get("evidence_completeness")
+    if isinstance(completeness, dict) and completeness.get("status") == "incomplete":
+        timeline.problems.append("close found the evidence incomplete (session.json)")
     if "time_to_recover" not in timeline.durations:
         timeline.problems.append(
             "no time to recover: the bundle does not record both detected_at and recovered_at"

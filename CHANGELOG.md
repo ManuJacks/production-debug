@@ -4,6 +4,11 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-05
+
+- Evidence check at `close` (2026-12-04 postmortem, action 1). `close` cross-checks the operator's node-shell sessions against the API server's audit events, and checks that every control plane contributed audit lines. The result goes into `session.json` as `evidence_completeness`, and a mismatch is warned about and noted. Run against the 2026-12-04 bundles, the check marks `-01`, `-02` and `-03` incomplete and `-04` complete, which matches the postmortem. `collect-audit-log`'s own node-shells are marked (`NODE_SHELL_PURPOSE`) and counted apart. The check reads every session in a log file, because two shells started on one node in the same second share a file.
+- The release checklist now requires rehearsing the exact release image before announcing it (`docs/RELEASE_POLICY.md`, step 6).
+- Field report: the first timed rehearsal. MTTR 10m13s, of which 9m03s passed before engagement, because no alert detects the incident.
 - Incident timings and MTTR: `incident-session.sh close --detected-at <time> --recovered-at <time>|now` records when the incident was detected and when service recovered, in the bundle's `session.json`. `python3 -m production_debug.incident_timings BUNDLE...` builds each incident's timeline from verified bundles: the first AI tool call, first diagnosis, and the operator's first command. It reports time to engage, time to AI diagnosis, time to the operator's first command, time to recover and MTTR, as median and mean. It refuses a bundle whose fingerprint differs from the one `close` recorded beside it, because verification alone proves a bundle safe, not unchanged. See `docs/incident-timings.md`.
 ## [0.4.1] - 2026-12-05
 

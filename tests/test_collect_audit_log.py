@@ -31,7 +31,7 @@ esac
 # Records its arguments and environment, then prints the node's lines.
 FAKE_NODE_SHELL = """#!/usr/bin/env bash
 node="$1"; shift
-echo "$node RECORD=${NODE_SHELL_RECORD_OUTPUT:-yes} $*" >>"$CALLS"
+echo "$node RECORD=${NODE_SHELL_RECORD_OUTPUT:-yes} PURPOSE=${NODE_SHELL_PURPOSE:-} $*" >>"$CALLS"
 [ "$node" != "${FAKE_FAIL_NODE:-}" ] || exit 3
 if [ -n "${FAKE_RUN_NODE_SCRIPT:-}" ]; then shift; exec "$@"; fi
 cat "$AUDIT_FIXTURES/$node.log" 2>/dev/null
@@ -138,7 +138,7 @@ def test_reads_each_node_through_node_shell_without_logging_the_raw_stream(
     result = run(str(tmp_path / "audit"), nodes=["cp1"], logs={"cp1": []})
     assert result.returncode == 0, result.stderr
     call = "\n".join(result.calls)  # the node script spans several lines
-    assert call.startswith("cp1 RECORD=no -- sh -c ")
+    assert call.startswith("cp1 RECORD=no PURPOSE=collect-audit-log -- sh -c ")
     assert call.count("cp1 RECORD=") == 1
     # The window opens 2 minutes before the session started, as an epoch.
     assert call.endswith(" sh /var/log/kubernetes/audit 1796410680")

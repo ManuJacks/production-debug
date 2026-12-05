@@ -225,3 +225,12 @@ def test_cli_text_and_json(tmp_path, capsys):
 )
 def test_parse_time(value, ok):
     assert (it.parse_time(value) is not None) is ok
+
+
+def test_incomplete_evidence_at_close_is_reported(tmp_path):
+    archive = bundle(
+        tmp_path, "SIM-11", {**FULL, "evidence_completeness": {"status": "incomplete"}}
+    )
+    t = it.timeline_from_archive(archive)
+    assert "close found the evidence incomplete (session.json)" in t.problems
+    assert t.durations["time_to_recover"] == 1800

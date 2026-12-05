@@ -74,7 +74,7 @@ INCIDENT_LABEL="production-debug/incident"
 TICKET_ANNOTATION="production-debug/ticket"
 EXPIRES_ANNOTATION="production-debug/expires-at"
 REQUESTER_ANNOTATION="production-debug/requested-by"
-IMAGE="${PROD_DEBUG_IMAGE:-ghcr.io/manujacks/production-debug:0.4.1}"
+IMAGE="${PROD_DEBUG_IMAGE:-ghcr.io/manujacks/production-debug:0.4.2}"
 # The node-shell image is privileged, so it is pinned by digest. It is the
 # worker inspector's image, which CI scans with Trivy.
 NODE_SHELL_IMAGE="busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
@@ -732,9 +732,38 @@ check_incident_times() {
     return 0
 }
 
+# Cross-checks the evidence in the operator pod (postmortem 2026-12-04,
+# action 1). Prints two lines: the result as one line of JSON (`null` if the
+# check could not run), then a note for session.json (empty if complete).
+evidence_completeness() {
+    local raw
+    # shellcheck disable=SC2016
+    if ! raw="$(kubectl exec -n "$OP_NS" "$OP_POD" -c console -- \
+        sh -c 'cd /app && python3 -m production_debug.evidence_completeness "$1"' sh "$OP_DIR" 2>/dev/null)"; then
+        printf 'null\n%s\n' "The evidence could not be cross-checked (an image older than 0.4.2 has no check)."
+        return 0
+    fi
+    "$PYTHON" -c '
+import json, sys
+try:
+    result = json.loads(sys.argv[1])
+    assert isinstance(result, dict) and result.get("status") in ("complete", "incomplete")
+except (ValueError, AssertionError):
+    print("null")
+    print("The evidence check gave an unreadable result.")
+    sys.exit()
+print(json.dumps(result, sort_keys=True))
+note = ""
+if result["status"] == "incomplete":
+    note = "Evidence incomplete: " + "; ".join(map(str, result.get("problems", []))) + "."
+print("".join(c for c in note if c not in "\"\\\n"))
+' "$raw"
+}
+
 # shellcheck disable=SC2016
 close() {
     local closer notes="" bundle_out archive report local_archive name
+    local checked completeness completeness_note
     [ -n "$out" ] || refuse "close needs --out <dir> for the bundle"
     check_incident_times
     whoami_person
@@ -765,6 +794,15 @@ close() {
         notes="$notes The API server audit log could not be read from every control-plane node (audit/summary.txt)."
     fi
 
+    echo "== cross-checking the evidence"
+    checked="$(evidence_completeness)"
+    completeness="$(head -n 1 <<<"$checked")"
+    completeness_note="$(sed -n 2p <<<"$checked")"
+    if [ -n "$completeness_note" ]; then
+        echo "warning: $completeness_note" >&2
+        notes="$notes $completeness_note"
+    fi
+
     echo "== recording the session"
     kubectl exec -i -n "$OP_NS" "$OP_POD" -c console -- sh -c 'cat > "$1/session.json"' sh "$OP_DIR" <<EOF
 {
@@ -776,6 +814,7 @@ close() {
   "closed_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "detected_at": "$detected_at",
   "recovered_at": "$recovered_at",
+  "evidence_completeness": $completeness,
   "notes": "${notes# }"
 }
 EOF

@@ -112,7 +112,9 @@ for node in "${nodes[@]}"; do
     # The command is recorded in the node-shell log; its output is not,
     # because it is the raw audit stream this script filters.
     # </dev/null: node-shell passes stdin through, like ssh.
-    if NODE_SHELL_RECORD_OUTPUT=no node-shell "$node" -- \
+    # NODE_SHELL_PURPOSE marks the log as this script's own reading, which
+    # evidence_completeness expects to be missing from the audit events.
+    if NODE_SHELL_RECORD_OUTPUT=no NODE_SHELL_PURPOSE=collect-audit-log node-shell "$node" -- \
         sh -c "$node_script" sh "$AUDIT_DIR" "$since_epoch" </dev/null >"$node_out" 2>/dev/null; then
         read_ok+=("$node")
     else

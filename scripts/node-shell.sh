@@ -26,6 +26,10 @@
 # NODE_SHELL_RECORD_OUTPUT=no, a one-command call records the command and its
 # exit status but not its output (collect-audit-log uses this for the raw
 # audit stream it filters); an interactive shell is always recorded.
+# NODE_SHELL_PURPOSE (lowercase, e.g. collect-audit-log) adds a "# purpose:"
+# line, so the evidence check can tell the toolkit's own shells apart.
+# Two shells started on one node in the same second share a log file; each
+# starts with its own header line.
 #
 # Runs in the operator pod, where the environment names the incident and the
 # image. The production-debug-operator-pods admission policy refuses any node
@@ -64,6 +68,8 @@ fi
 [[ "$INCIDENT" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$ ]] ||
     refuse "no incident: PRODUCTION_DEBUG_INCIDENT_ID is not set; run this in the operator console"
 [[ "$IMAGE" == *@sha256:* ]] || refuse "NODE_SHELL_IMAGE must be pinned by digest"
+purpose="${NODE_SHELL_PURPOSE:-}"
+[[ -z "$purpose" || "$purpose" =~ ^[a-z][a-z0-9-]{0,39}$ ]] || refuse "invalid NODE_SHELL_PURPOSE '$purpose'"
 kubectl get node "$node" >/dev/null || refuse "node '$node' not found"
 
 # Pod names are at most 63 characters: keep the node's start and add a suffix.
@@ -134,6 +140,7 @@ kubectl wait --for=condition=Ready "pod/$pod" -n "$NAMESPACE" --timeout=120s >/d
 
 {
     echo "# incident=$INCIDENT node=$node pod=$pod started=$stamp"
+    [ -z "$purpose" ] || echo "# purpose: $purpose"
     if [ "${#command[@]}" -gt 0 ]; then
         printf '# command:'
         printf ' %q' "${command[@]}"
