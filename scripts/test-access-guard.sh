@@ -66,7 +66,11 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-kubectl create namespace debug-inspector --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+# Only create it: applying a bare namespace over the installed one would drop
+# the labels the install set (its last-applied configuration is replaced).
+if [ "$created_inspector_ns" = yes ]; then
+    kubectl create namespace debug-inspector >/dev/null
+fi
 
 kubectl create namespace "$APPROVED" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl label namespace "$APPROVED" "$LABEL=true" --overwrite >/dev/null

@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+- `scripts/test-access-guard.sh` no longer re-applies a bare `debug-inspector` namespace when one is installed. Doing so replaced the namespace's last-applied configuration and dropped its `app.kubernetes.io/part-of` label, which showed up as drift in `kubectl diff` after the 0.5.0 rehearsal. It now creates the namespace only when it is missing.
+
 ## [0.5.0] - 2026-12-05
 
 - Helm chart for the standing install ([ADR 011](docs/adr/011-helm-chart-for-the-standing-install.md), `charts/production-debug`). It is generated from `gitops/` by `scripts/build-helm-chart.py`, and a test requires it to render the same objects as `kubectl kustomize` for lab and production. Values cover only the image, the reaper schedule, the environment and the lab switches; the schema refuses unknown keys. Production refuses break-glass and the lab egress. Uninstall keeps `debug-system` and `debug-operator`, so it never deletes an open session. Releases push the chart to `oci://ghcr.io/manujacks/charts/production-debug` and sign it with cosign. A kind job in CI installs it, runs the live admission suites, then upgrades and uninstalls it.
