@@ -33,6 +33,7 @@ Behavior-impacting changes must update `CHANGELOG.md` with:
 3. Docs updated for any user-visible behavior
 4. Version updated/tagged according to semantic versioning
 5. For container releases, verify the published image signature and confirm that its SBOM is attached. A signed build-provenance attestation is not currently published by the configured workflow.
+6. **Rehearse the exact release before announcing it.** After the tag's image is published, run one incident session on a live cluster with that image, by digest. Use the change's own feature, at realistic timing: for example, the AI calling tools as soon as the session opens. Only then publish the release notes. If the rehearsal fails, cut a patch release and mark the failed release's notes as superseded. This rule comes from the 2026-12-04 postmortem, action 3. It caught a 0.3.0 fault (audit events lost to NUL bytes) and a 0.4.0 fault (SLIs blind to calls made before the first scrape). Both passed CI and release-candidate tests.
 
 ## Supply chain controls
 

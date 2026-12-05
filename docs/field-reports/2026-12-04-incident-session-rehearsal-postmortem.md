@@ -124,9 +124,9 @@ The difference between the logs and the audit events (F6) was noticed by a perso
 
 | # | Action | Type | Status |
 |---|---|---|---|
-| 1 | At `close`, compare the node-shell logs with the audit events' node-shell exec sessions, and record any mismatch in `session.json`. | Detect | Open |
-| 2 | Tool-call and session metrics, an SLO for the MCP server, and alerts, including a session nearing its deadline without `close` | Detect | In progress |
-| 3 | Rehearse on the exact release build (tag, digest) before announcing a release, and add it to `RELEASE_POLICY.md` | Prevent | Open |
+| 1 | At `close`, compare the node-shell logs with the audit events' node-shell exec sessions, and record any mismatch in `session.json`. | Detect | Done in 0.4.2 (`evidence_completeness`). Run against this postmortem's bundles, it marks `-01`, `-02` and `-03` incomplete and `-04` complete |
+| 2 | Tool-call and session metrics, an SLO for the MCP server, and alerts, including a session nearing its deadline without `close` | Detect | Done in 0.4.0 and 0.4.1 ([SLO.md](../SLO.md)). The deadline page was tested end to end through ntfy on 2026-12-05 |
+| 3 | Rehearse on the exact release build (tag, digest) before announcing a release, and add it to `RELEASE_POLICY.md` | Prevent | Done. Practised from 0.4.0, where it caught the SLIs missing calls made before the first scrape (fixed in 0.4.1). Now step 6 of the release checklist |
 | 4 | Tests that run node-side scripts for real against fixture files, not only through fakes | Prevent | Done for `collect-audit-log` (PR #28) |
 | 5 | Remove hand-made lab state; everything the lab runs comes from a repository | Prevent | Done (DaemonSet removed, PR #31) |
 | 6 | Sign incident bundles (Vault transit proposed), so a bundle cannot be altered after `close` | Integrity | Open: needs a key-custody decision |

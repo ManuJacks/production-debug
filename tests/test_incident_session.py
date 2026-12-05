@@ -62,6 +62,9 @@ case "$args" in
     exit 0 ;;
   exec\ *\ test\ -f\ *) exit 0 ;;
   exec\ *collect-audit-log*) exit "${FAKE_AUDIT_STATUS:-0}" ;;
+  exec\ *evidence_completeness*)
+    [ -n "${FAKE_COMPLETENESS:-}" ] || exit 1
+    printf '%s\n' "$FAKE_COMPLETENESS"; exit 0 ;;
   exec\ *cat\ /tmp/incident-bundle/out/*.tar.gz) cat "$FAKE_ARCHIVE"; exit 0 ;;
   exec\ *cat\ /tmp/incident-bundle/out/*.json) echo '{}'; exit 0 ;;
   exec\ *cat\ /tmp/incident-bundle/mcp/*) echo '{"event":"tool_call"}'; exit 0 ;;
@@ -542,6 +545,106 @@ def test_close_collects_verifies_then_ends_the_session(fake, archive):
     assert first_delete > bundle_call
 
 
+def test_close_records_detection_and_recovery_times(fake, archive):
+    result = fake(
+        "close",
+        "--out",
+        str(fake.tmp / "evidence"),
+        "--detected-at",
+        "2026-12-05T04:00:00Z",
+        "--recovered-at",
+        "now",
+        FAKE_OPEN="SIM-1",
+        FAKE_ARCHIVE=str(archive),
+        FAKE_ARCHIVE_NAME=archive.name,
+        PROD_DEBUG_PYTHON=os.environ.get("PYTHON", "python3"),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    session = json.loads(fake.stdin_files()[-1].read_text())
+    assert session["detected_at"] == "2026-12-05T04:00:00Z"
+    assert re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", session["recovered_at"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--detected-at", "2026-12-05"], "not a UTC time"),
+        (["--detected-at", "2026-02-30T00:00:00Z"], "not a real time"),
+        (["--recovered-at", "2099-01-01T00:00:00Z"], "in the future"),
+        (
+            [
+                "--detected-at",
+                "2026-12-05T04:00:00Z",
+                "--recovered-at",
+                "2026-12-05T03:00:00Z",
+            ],
+            "before --detected-at",
+        ),
+    ],
+)
+def test_close_refuses_bad_incident_times_before_touching_anything(fake, args, message):
+    result = fake("close", "--out", "b", *args, FAKE_OPEN="SIM-1")
+    assert result.returncode == 2
+    assert message in result.stderr
+    assert fake.calls() == []
+
+
+def test_incident_times_are_only_for_close(fake):
+    result = fake("status", "--recovered-at", "now")
+    assert result.returncode == 2
+    assert "are for close" in result.stderr
+
+
+def _close_with(fake, archive, **env):
+    result = fake(
+        "close",
+        "--out",
+        str(fake.tmp / "evidence"),
+        FAKE_OPEN="SIM-1",
+        FAKE_ARCHIVE=str(archive),
+        FAKE_ARCHIVE_NAME=archive.name,
+        PROD_DEBUG_PYTHON=os.environ.get("PYTHON", "python3"),
+        **env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result, json.loads(fake.stdin_files()[-1].read_text())
+
+
+def test_close_records_complete_evidence(fake, archive):
+    check = {"status": "complete", "problems": [], "node_shell_logs": 3}
+    result, session = _close_with(fake, archive, FAKE_COMPLETENESS=json.dumps(check))
+    assert session["evidence_completeness"] == check
+    assert "incomplete" not in session["notes"]
+    assert "warning" not in result.stderr
+    calls = fake.calls()
+    check_call = next(i for i, c in enumerate(calls) if "evidence_completeness" in c)
+    audit_call = next(i for i, c in enumerate(calls) if "collect-audit-log" in c)
+    bundle_call = next(i for i, c in enumerate(calls) if "incident_bundle.sh" in c)
+    assert audit_call < check_call < bundle_call
+
+
+def test_close_warns_and_records_incomplete_evidence_but_still_closes(fake, archive):
+    check = {"status": "incomplete", "problems": ['no audit lines read from "cp1"']}
+    result, session = _close_with(fake, archive, FAKE_COMPLETENESS=json.dumps(check))
+    assert session["evidence_completeness"]["status"] == "incomplete"
+    assert "Evidence incomplete: no audit lines read from cp1." in session["notes"]
+    assert "warning: Evidence incomplete" in result.stderr
+    assert any(c.startswith("delete") for c in fake.calls())
+
+
+@pytest.mark.parametrize(
+    ("output", "note"),
+    [("", "could not be cross-checked"), ("not json", "unreadable result")],
+)
+def test_close_notes_when_evidence_cannot_be_checked(fake, archive, output, note):
+    env = {"FAKE_COMPLETENESS": output} if output else {}
+    _, session = _close_with(fake, archive, **env)
+    assert session["evidence_completeness"] is None
+    assert note in session["notes"]
+
+
 def test_close_notes_an_unreadable_audit_log_and_still_closes(fake, archive):
     result = fake(
         "close",
@@ -681,6 +784,31 @@ def test_node_shell_can_leave_a_commands_output_out_of_its_log(fake):
     assert "# command: cat /var/log/kubernetes/audit/audit.log" in text
     assert "# output not recorded (NODE_SHELL_RECORD_OUTPUT=no)" in text
     assert "status=0" in text
+
+
+def test_node_shell_records_its_purpose_under_the_header(fake):
+    log_dir = fake.tmp / "operator"
+    result = fake(
+        "cp1", "--", "true",
+        script=NODE_SHELL,
+        INCIDENT_LOG_DIR=str(log_dir),
+        NODE_SHELL_PURPOSE="collect-audit-log",
+        **NODE_ENV,
+    )  # fmt: skip
+    assert result.returncode == 0, result.stderr
+    (log,) = log_dir.glob("node-shell-cp1-*.log")
+    lines = log.read_text().splitlines()
+    assert lines[0].startswith("# incident=SIM-1 node=cp1 pod=node-shell-cp1-")
+    assert lines[1] == "# purpose: collect-audit-log"
+
+
+def test_node_shell_refuses_a_malformed_purpose(fake):
+    result = fake(
+        "cp1", "--", "true", script=NODE_SHELL, NODE_SHELL_PURPOSE="x; rm -rf /", **NODE_ENV
+    )  # fmt: skip
+    assert result.returncode == 2
+    assert "invalid NODE_SHELL_PURPOSE" in result.stderr
+    assert fake.created() == []
 
 
 def test_node_shell_hides_only_the_expected_pod_security_warning(fake):

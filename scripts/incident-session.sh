@@ -9,6 +9,7 @@
 #   scripts/incident-session.sh mcp-config
 #   scripts/incident-session.sh console
 #   scripts/incident-session.sh close --out <dir>
+#       [--detected-at <time>] [--recovered-at <time>|now]
 #   scripts/incident-session.sh abort --incident <id>
 #
 # A session is one incident ID and two pods:
@@ -40,7 +41,12 @@
 #         grants for this incident, break-glass for this incident, and the
 #         session's Secret and ConfigMaps. If collection fails, nothing is
 #         removed. Close before the session's deadline: the pods' storage ends
-#         with them.
+#         with them. --detected-at (when the incident was detected: the
+#         alert, or the report) and --recovered-at (when service was
+#         restored; `now` is allowed) are recorded in the bundle's
+#         session.json, in UTC (2026-12-05T04:39:53Z). They are what
+#         incident timings and MTTR are measured from
+#         (docs/incident-timings.md).
 # abort   ends the session without collecting anything. Repeat the incident ID
 #         to confirm.
 #
@@ -68,7 +74,7 @@ INCIDENT_LABEL="production-debug/incident"
 TICKET_ANNOTATION="production-debug/ticket"
 EXPIRES_ANNOTATION="production-debug/expires-at"
 REQUESTER_ANNOTATION="production-debug/requested-by"
-IMAGE="${PROD_DEBUG_IMAGE:-ghcr.io/manujacks/production-debug:0.4.1}"
+IMAGE="${PROD_DEBUG_IMAGE:-ghcr.io/manujacks/production-debug:0.4.2}"
 # The node-shell image is privileged, so it is pinned by digest. It is the
 # worker inspector's image, which CI scans with Trivy.
 NODE_SHELL_IMAGE="busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
@@ -80,7 +86,7 @@ OP_DIR="/tmp/incident-bundle/operator"
 OUT_DIR="/tmp/incident-bundle/out"
 
 usage() {
-    sed -n '3,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+    sed -n '3,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
@@ -104,11 +110,13 @@ approver=""
 jenkins_file=""
 ca_file=""
 out=""
+detected_at=""
+recovered_at=""
 started_at=""
 args=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --env | --incident | --ttl | --grant | --approved-by | --jenkins-credentials | --trusted-ca | --image | --out)
+        --env | --incident | --ttl | --grant | --approved-by | --jenkins-credentials | --trusted-ca | --image | --out | --detected-at | --recovered-at)
             [ "$#" -ge 2 ] || usage
             case "$1" in
                 --env) env_name="$2" ;;
@@ -120,6 +128,8 @@ while [ "$#" -gt 0 ]; do
                 --trusted-ca) ca_file="$2" ;;
                 --image) IMAGE="$2" ;;
                 --out) out="$2" ;;
+                --detected-at) detected_at="$2" ;;
+                --recovered-at) recovered_at="$2" ;;
             esac
             shift 2
             ;;
@@ -697,10 +707,65 @@ copy_mcp_file() {
             sh -c 'mkdir -p "$1/mcp" && cat > "$1/mcp/$2"' sh "$OP_DIR" "$name"
 }
 
+# An incident time from the command line, as Unix seconds. Refuses anything
+# but whole-second UTC (or `now` where allowed), and times in the future.
+incident_time() {
+    local flag="$1" value="$2" seconds
+    [[ "$value" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
+        refuse "$flag '$value' is not a UTC time like 2026-12-05T04:39:53Z"
+    seconds="$(date -u -d "$value" +%s 2>/dev/null)" ||
+        refuse "$flag '$value' is not a real time"
+    [ "$seconds" -le "$(($(date -u +%s) + 60))" ] ||
+        refuse "$flag '$value' is in the future"
+    echo "$seconds"
+}
+
+# Checks --detected-at and --recovered-at before close touches anything.
+check_incident_times() {
+    local detected recovered
+    [ "$recovered_at" = now ] && recovered_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    [ -z "$detected_at" ] || detected="$(incident_time --detected-at "$detected_at")"
+    [ -z "$recovered_at" ] || recovered="$(incident_time --recovered-at "$recovered_at")"
+    if [ -n "$detected_at" ] && [ -n "$recovered_at" ] && [ "$recovered" -lt "$detected" ]; then
+        refuse "--recovered-at $recovered_at is before --detected-at $detected_at"
+    fi
+    return 0
+}
+
+# Cross-checks the evidence in the operator pod (postmortem 2026-12-04,
+# action 1). Prints two lines: the result as one line of JSON (`null` if the
+# check could not run), then a note for session.json (empty if complete).
+evidence_completeness() {
+    local raw
+    # shellcheck disable=SC2016
+    if ! raw="$(kubectl exec -n "$OP_NS" "$OP_POD" -c console -- \
+        sh -c 'cd /app && python3 -m production_debug.evidence_completeness "$1"' sh "$OP_DIR" 2>/dev/null)"; then
+        printf 'null\n%s\n' "The evidence could not be cross-checked (an image older than 0.4.2 has no check)."
+        return 0
+    fi
+    "$PYTHON" -c '
+import json, sys
+try:
+    result = json.loads(sys.argv[1])
+    assert isinstance(result, dict) and result.get("status") in ("complete", "incomplete")
+except (ValueError, AssertionError):
+    print("null")
+    print("The evidence check gave an unreadable result.")
+    sys.exit()
+print(json.dumps(result, sort_keys=True))
+note = ""
+if result["status"] == "incomplete":
+    note = "Evidence incomplete: " + "; ".join(map(str, result.get("problems", []))) + "."
+print("".join(c for c in note if c not in "\"\\\n"))
+' "$raw"
+}
+
 # shellcheck disable=SC2016
 close() {
     local closer notes="" bundle_out archive report local_archive name
+    local checked completeness completeness_note
     [ -n "$out" ] || refuse "close needs --out <dir> for the bundle"
+    check_incident_times
     whoami_person
     closer="$requester"
     incident="$(open_incident)"
@@ -729,6 +794,15 @@ close() {
         notes="$notes The API server audit log could not be read from every control-plane node (audit/summary.txt)."
     fi
 
+    echo "== cross-checking the evidence"
+    checked="$(evidence_completeness)"
+    completeness="$(head -n 1 <<<"$checked")"
+    completeness_note="$(sed -n 2p <<<"$checked")"
+    if [ -n "$completeness_note" ]; then
+        echo "warning: $completeness_note" >&2
+        notes="$notes $completeness_note"
+    fi
+
     echo "== recording the session"
     kubectl exec -i -n "$OP_NS" "$OP_POD" -c console -- sh -c 'cat > "$1/session.json"' sh "$OP_DIR" <<EOF
 {
@@ -738,6 +812,9 @@ close() {
   "opened_by": "$(kubectl get pod "$OP_POD" -n "$OP_NS" -o go-template="{{index .metadata.annotations \"$REQUESTER_ANNOTATION\"}}")",
   "closed_by": "$closer",
   "closed_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "detected_at": "$detected_at",
+  "recovered_at": "$recovered_at",
+  "evidence_completeness": $completeness,
   "notes": "${notes# }"
 }
 EOF
@@ -782,6 +859,10 @@ abort() {
     echo "aborting: no evidence will be collected" >&2
     teardown
 }
+
+if [ "$action" != close ] && [ -n "$detected_at$recovered_at" ]; then
+    refuse "--detected-at and --recovered-at are for close"
+fi
 
 case "$action" in
     start) start ;;
