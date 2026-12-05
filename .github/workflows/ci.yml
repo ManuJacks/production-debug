@@ -227,3 +227,67 @@ jobs:
           name: incident-archive
           path: incident-output
           if-no-files-found: ignore
+
+  helm-chart-lifecycle:
+    name: Helm chart lifecycle (kind)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
+      - name: Build diagnostic image
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25  # v5
+        with:
+          context: .
+          file: ./docker/Dockerfile
+          load: true
+          tags: production-debug:ci
+          cache-from: type=gha
+      - name: Create kind cluster
+        uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc  # v1
+        with:
+          cluster_name: pd-helm
+      - name: Load image into kind
+        run: kind load docker-image production-debug:ci --name pd-helm
+
+      - name: Chart is up to date and lints
+        run: |
+          python3 scripts/build-helm-chart.py --check
+          helm lint charts/production-debug
+          helm lint charts/production-debug -f charts/production-debug/ci/lab-values.yaml
+
+      - name: Install (lab values)
+        run: |
+          helm install production-debug charts/production-debug --namespace kube-system \
+            -f charts/production-debug/ci/lab-values.yaml \
+            --set image.repository=docker.io/library/production-debug --set image.tag=ci \
+            --wait --timeout 5m
+
+      - name: Admission policies guard production-debug access (live cases)
+        run: bash scripts/test-access-guard.sh kind-pd-helm
+
+      - name: Incident-session policies guard the operator (live cases)
+        run: bash scripts/test-operator-guard.sh kind-pd-helm
+
+      - name: Grant reaper removes expired grants (live)
+        run: bash scripts/test-grant-reaper.sh kind-pd-helm production-debug:ci
+
+      - name: Upgrade changes only what the values change
+        run: |
+          helm upgrade production-debug charts/production-debug --namespace kube-system \
+            -f charts/production-debug/ci/lab-values.yaml \
+            --set image.repository=docker.io/library/production-debug --set image.tag=ci \
+            --set grantReaper.schedule='*/10 * * * *' --wait --timeout 5m
+          [ "$(kubectl get cronjob -n debug-system prod-debug-grant-reaper -o jsonpath='{.spec.schedule}')" = '*/10 * * * *' ]
+          [ "$(helm history production-debug -n kube-system -o json | jq length)" = 2 ]
+
+      - name: Uninstall removes the release and keeps the session namespaces
+        run: |
+          helm uninstall production-debug --namespace kube-system --wait
+          left="$(kubectl get clusterroles,clusterrolebindings,validatingadmissionpolicies,validatingadmissionpolicybindings -o name | grep -E 'prod-debug|production-debug' || true)"
+          [ -z "$left" ] || { echo "left behind: $left"; exit 1; }
+          kubectl get namespace debug-system debug-operator
+          ! kubectl get namespace debug-inspector -o name 2>/dev/null | grep -q . || \
+            kubectl wait --for=delete namespace/debug-inspector --timeout=120s

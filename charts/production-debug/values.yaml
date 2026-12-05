@@ -1,0 +1,29 @@
+# Safe settings only. The admission policies, RBAC verbs and network
+# policies are fixed in the chart: no value can loosen them.
+
+# lab or production. Production refuses to render with break-glass or the
+# lab egress enabled.
+environment: production
+
+image:
+  repository: ghcr.io/manujacks/production-debug
+  # Defaults to the chart's appVersion.
+  tag: ""
+  # sha256:<64 hex>. Set it in production: the image is then pinned by
+  # digest, as the release notes give it.
+  digest: ""
+
+grantReaper:
+  # How often expired incident grants are removed.
+  schedule: "*/5 * * * *"
+
+# Lab only (ADR 009): cluster-wide read for the AI, approved by a second
+# person, through scripts/grant-incident-access.sh --breakglass.
+breakglass:
+  enabled: false
+
+# Lab only: lets the MCP pod reach the lab's Jenkins (8080) and registry
+# (5443) at one address, and the API server on 6443.
+labEgress:
+  enabled: false
+  cidr: 10.97.0.1/32

@@ -42,6 +42,7 @@ Bundle sanitization is best-effort pattern matching. Verification rejects known 
 
 ## Next hardening steps
 
-1. Promote image digests in GitOps environments and verify signatures before deployment.
+1. Promote image digests in GitOps environments and verify signatures before deployment. The Helm chart takes `image.digest`, and its signature can be verified like the image's.
 2. Add adversarial archive tests for links, duplicate entries, oversized payloads, and existing extraction directories.
-3. Measure incident time-to-diagnosis and handoff completeness in game-day exercises.
+3. Measure handoff completeness in game-day exercises. Time to diagnosis and time to recover are measured from 0.4.2 ([incident-timings.md](incident-timings.md)).
+4. Sign incident bundles, so a bundle and its close-time fingerprint cannot both be rewritten (postmortem 2026-12-04, action 6).

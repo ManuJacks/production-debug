@@ -1,0 +1,5 @@
+environment: lab
+breakglass:
+  enabled: true
+labEgress:
+  enabled: true

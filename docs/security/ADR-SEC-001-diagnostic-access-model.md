@@ -327,7 +327,8 @@ from inside the `production-debug` pod (image `0.2.0`) and by impersonation:
   - `status.typeChecking` is empty
 
 **ADR 009 changes, verified on kind** (2026-12-03, Kubernetes v1.37.0,
-throwaway cluster; not yet on the HA lab):
+throwaway cluster. The same suites run on kind in CI on every change, and
+from 0.5.0 also against the installed Helm chart):
 
 | Check | Result |
 |---|---|

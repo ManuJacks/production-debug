@@ -1,0 +1,18 @@
+apiVersion: v2
+name: production-debug
+description: >-
+  The standing install of production-debug: an AI diagnoses read-only, a
+  person fixes, within an incident session (ADR 010). Namespaces,
+  identities, roles, admission policies, network policies, the grant reaper
+  and the worker inspector. Incident sessions themselves are opened and
+  closed by scripts/incident-session.sh, never by Helm.
+type: application
+version: 0.5.0
+appVersion: "0.5.0"
+kubeVersion: ">=1.30.0-0"
+home: https://manujacks.github.io/production-debug/
+sources:
+  - https://github.com/ManuJacks/production-debug
+keywords: [incident-response, sre, mcp, kubernetes, admission-policy]
+annotations:
+  artifacthub.io/license: MIT

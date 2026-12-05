@@ -87,7 +87,10 @@ securityContext:
 
 ### Deploying Scoped Pod
 ```bash
-kubectl apply -k k8s/
+# The standing install: the Helm chart (ADR 011) or the kustomize files it is generated from.
+helm install production-debug oci://ghcr.io/manujacks/charts/production-debug \
+  --version <version> --namespace kube-system --set image.digest=sha256:<digest>
+# or: kubectl apply -k gitops/clusters/<env>
 scripts/grant-incident-access.sh --env <env> grant <incident-namespace> [--logs]
 kubectl exec -it -n debug-system pod/production-debug -- env INCIDENT_NAMESPACE=<incident-namespace> /bin/bash
 # when the incident closes:

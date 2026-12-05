@@ -4,6 +4,11 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-05
+
+- Helm chart for the standing install ([ADR 011](docs/adr/011-helm-chart-for-the-standing-install.md), `charts/production-debug`). It is generated from `gitops/` by `scripts/build-helm-chart.py`, and a test requires it to render the same objects as `kubectl kustomize` for lab and production. Values cover only the image, the reaper schedule, the environment and the lab switches; the schema refuses unknown keys. Production refuses break-glass and the lab egress. Uninstall keeps `debug-system` and `debug-operator`, so it never deletes an open session. Releases push the chart to `oci://ghcr.io/manujacks/charts/production-debug` and sign it with cosign. A kind job in CI installs it, runs the live admission suites, then upgrades and uninstalls it.
+- Field report follow-up: with kubernetes-in-finance's new CI alerts, the same rehearsal went from no detection to an alert 2m24s after the fault, and from 11m53s to 4m05s fault to recovered.
+
 ## [0.4.2] - 2026-12-05
 
 - Evidence check at `close` (2026-12-04 postmortem, action 1). `close` cross-checks the operator's node-shell sessions against the API server's audit events, and checks that every control plane contributed audit lines. The result goes into `session.json` as `evidence_completeness`, and a mismatch is warned about and noted. Run against the 2026-12-04 bundles, the check marks `-01`, `-02` and `-03` incomplete and `-04` complete, which matches the postmortem. `collect-audit-log`'s own node-shells are marked (`NODE_SHELL_PURPOSE`) and counted apart. The check reads every session in a log file, because two shells started on one node in the same second share a file.
