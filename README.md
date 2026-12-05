@@ -519,11 +519,13 @@ and closed with `scripts/incident-session.sh`.
 
 Both include the worker registry-trust inspector, which runs alone in the `debug-inspector` namespace ([docs/WORKER_INSPECTOR.md](docs/WORKER_INSPECTOR.md)).
 
-Attach to the debug pod:
+When you want a general-purpose debug pod, apply it on demand and attach to it. It is not part of the standing install: it expires after 1 hour, with its token, and Helm and Flux cannot keep a pod that expires. Delete and re-apply it for longer work:
 
 ```bash
+kubectl apply -f k8s/debug-pod.yaml
 kubectl exec -it -n debug-system \
   pod/production-debug -- /bin/bash
+kubectl delete -f k8s/debug-pod.yaml   # when done
 ```
 
 The pod starts with no access to any workload namespace. Grant read-only access to the incident namespaces only, and revoke it when the incident closes (run with operator credentials). Each namespace must be allowed by `access/<env>.namespaces` (production: listed by name; lab: `*`, any namespace) and labelled `production-debug/diagnosable=true` by the platform, and the current kubeconfig context must match that file's `context=`. Without `--logs`, the MCP log tool and the evidence collector's log steps are Forbidden:

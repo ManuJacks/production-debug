@@ -7,8 +7,8 @@ description: >-
   and the worker inspector. Incident sessions themselves are opened and
   closed by scripts/incident-session.sh, never by Helm.
 type: application
-version: 0.5.1
-appVersion: "0.5.1"
+version: 0.5.2
+appVersion: "0.5.2"
 kubeVersion: ">=1.30.0-0"
 home: https://manujacks.github.io/production-debug/
 sources:

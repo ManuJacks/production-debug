@@ -5,11 +5,10 @@ resources:
   - rbac.yaml
   - admission-policy.yaml
   - grant-reaper.yaml
-  - debug-pod.yaml
   - worker-inspector.yaml
   - incident-session.yaml
   - network-policy.yaml
 
 images:
   - name: ghcr.io/manujacks/production-debug
-    newTag: 0.5.1
+    newTag: 0.5.2

@@ -45,8 +45,9 @@ A chart also brings risks that a plain kustomize install does not have:
 3. **Production refuses lab settings.** With `environment: production`, the
    chart fails to render if break-glass or the lab egress is enabled.
 4. **The standing install only.** Namespaces, identities, roles, admission
-   policies, network policies, the grant reaper, the debug pod and the worker
-   inspector. Incident sessions, grants, the operator binding and node shells
+   policies, network policies, the grant reaper and the worker inspector
+   (the debug pod left the standing install in 0.5.2: see the amendment
+   below). Incident sessions, grants, the operator binding and node shells
    stay with the scripts, which create and expire them.
 5. **Uninstall never deletes a session.** `debug-system` and `debug-operator`
    carry `helm.sh/resource-policy: keep`. Delete them by hand once no
@@ -95,3 +96,16 @@ helm-controller installs this chart on the lab:
 A release reaches the lab as a KIF pull request that changes the two
 digests. `kubectl apply -k gitops/clusters/lab` is no longer used there.
 
+## Amendment, 2026-12-05: the debug pod is not part of the chart (0.5.2)
+
+The chart rendered the general-purpose debug pod, a bare pod with
+`activeDeadlineSeconds: 3600` (ADR-SEC-001). Nothing recreates a bare pod,
+so an hour after every install it was dead. Helm's install then timed out
+waiting for it, and Flux reported the release Ready over it; on the KIF lab
+both happened on 2026-12-05. A hand-recreated pod with a different spec
+also stopped the release reconciling, because a pod's spec cannot be
+patched. The pod's expiry is a security control and stays. The pod leaves
+the standing install instead: `gitops/base`, the `k8s/` kustomization and
+the chart no longer include it, `k8s/debug-pod.yaml` is applied on demand,
+and a test refuses a bare Pod in either install. Its restart policy is now
+`OnFailure`, so a container-runtime restart no longer ends it early.
