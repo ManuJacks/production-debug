@@ -505,6 +505,8 @@ helm install production-debug oci://ghcr.io/manujacks/charts/production-debug \
 # lab: --set environment=lab --set breakglass.enabled=true --set labEgress.enabled=true
 ```
 
+With Flux, install it with an `OCIRepository` that pins the chart by digest and verifies its keyless signature, and a `HelmRelease`. kubernetes-in-finance does this for its lab: see its `kubernetes/production-debug/` and CHG-2026-12-05-flux-production-debug, which also shows how to adopt an install made with `kubectl apply`.
+
 Or apply the Kustomize deployment, from which the chart is generated:
 
 ```bash
@@ -844,7 +846,6 @@ This project is an evolving engineering reference and diagnostic toolkit. Its cu
 **Roadmap (not implemented):**
 
 - Signed incident bundles (today: SHA-256 fingerprint, checked against the one recorded at close).
-- Flux installing the Helm chart (a `HelmRelease`) instead of the kustomize files, leaving one install route.
 - Load testing the MCP server against its rate limit and latency SLO.
 - Signed or append-only storage for the MCP debug log and operator session records (today: files in the pods, collected into the bundle at close).
 - End-to-end coverage for scenarios beyond `01-crashloop`.
