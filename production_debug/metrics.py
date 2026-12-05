@@ -103,6 +103,7 @@ class Metrics:
         self.server_starts = 0
         self.parse_errors = 0
         self.last_call: float | None = None
+        self.baselined = False
         self._lock = threading.Lock()
 
     def observe_line(self, line: str) -> None:
@@ -145,7 +146,26 @@ class Metrics:
         self.duration_sum[tool] = self.duration_sum.get(tool, 0.0) + seconds
         self.duration_count[tool] = self.duration_count.get(tool, 0) + 1
 
-    def render(self) -> str:
+    def scrape(self, prometheus: bool) -> str:
+        """What GET /metrics returns.
+
+        Prometheus cannot see the increase of a counter whose first sample
+        is already above 0, and the AI usually calls tools before the pod's
+        first scrape: on 2026-12-05 every call of a session on the released
+        0.4.0 image was missed that way. So until Prometheus has scraped
+        once, its scrape shows every counter at 0. Calls made by then
+        appear one scrape later, as an increase it can see. Other readers
+        always get the current values and do not use up the baseline.
+        """
+        with self._lock:
+            baseline = prometheus and not self.baselined
+            if prometheus:
+                self.baselined = True
+        return self.render(baseline=baseline)
+
+    def render(self, baseline: bool = False) -> str:
+        """The exposition text; with baseline, every counter at 0."""
+        z = 0 if baseline else 1
         with self._lock:
             out: list[str] = []
 
@@ -160,7 +180,7 @@ class Metrics:
             )
             for (tool, outcome), n in sorted(self.calls.items()):
                 out.append(
-                    f'production_debug_tool_calls_total{{tool="{tool}",outcome="{outcome}"}} {n}'
+                    f'production_debug_tool_calls_total{{tool="{tool}",outcome="{outcome}"}} {n * z}'
                 )
             family(
                 "production_debug_tool_call_duration_seconds",
@@ -171,16 +191,16 @@ class Metrics:
                 for bound, n in zip(BUCKETS, self.buckets[tool], strict=True):
                     out.append(
                         "production_debug_tool_call_duration_seconds_bucket"
-                        f'{{tool="{tool}",le="{bound:g}"}} {n}'
+                        f'{{tool="{tool}",le="{bound:g}"}} {n * z}'
                     )
-                count = self.duration_count[tool]
+                count = self.duration_count[tool] * z
                 out.append(
                     "production_debug_tool_call_duration_seconds_bucket"
                     f'{{tool="{tool}",le="+Inf"}} {count}'
                 )
                 out.append(
                     f'production_debug_tool_call_duration_seconds_sum{{tool="{tool}"}} '
-                    f"{self.duration_sum[tool]:.6f}"
+                    f"{self.duration_sum[tool] * z:.6f}"
                 )
                 out.append(
                     f'production_debug_tool_call_duration_seconds_count{{tool="{tool}"}} {count}'
@@ -190,19 +210,23 @@ class Metrics:
                 "counter",
                 "Diagnoses recorded with record_diagnosis.",
             )
-            out.append(f"production_debug_diagnoses_total {self.diagnoses}")
+            out.append(f"production_debug_diagnoses_total {self.diagnoses * z}")
             family(
                 "production_debug_mcp_server_starts_total",
                 "counter",
                 "MCP server processes started (one per client connection).",
             )
-            out.append(f"production_debug_mcp_server_starts_total {self.server_starts}")
+            out.append(
+                f"production_debug_mcp_server_starts_total {self.server_starts * z}"
+            )
             family(
                 "production_debug_log_parse_errors_total",
                 "counter",
                 "Debug-log lines that were not JSON objects.",
             )
-            out.append(f"production_debug_log_parse_errors_total {self.parse_errors}")
+            out.append(
+                f"production_debug_log_parse_errors_total {self.parse_errors * z}"
+            )
             family(
                 "production_debug_session_info",
                 "gauge",
@@ -280,7 +304,8 @@ def make_handler(metrics: Metrics) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:  # noqa: N802 (http.server's naming)
             if self.path == "/metrics":
-                body = metrics.render().encode()
+                agent = self.headers.get("User-Agent", "")
+                body = metrics.scrape(agent.startswith("Prometheus/")).encode()
                 content_type = "text/plain; version=0.0.4; charset=utf-8"
             elif self.path == "/healthz":
                 body, content_type = b"ok\n", "text/plain; charset=utf-8"

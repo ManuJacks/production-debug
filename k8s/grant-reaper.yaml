@@ -213,7 +213,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: reaper
-              image: ghcr.io/manujacks/production-debug:0.4.0
+              image: ghcr.io/manujacks/production-debug:0.4.1
               imagePullPolicy: IfNotPresent
               command: ["/bin/bash", "/opt/reaper/reap-expired-grants.sh"]
               env:

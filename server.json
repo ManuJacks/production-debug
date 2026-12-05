@@ -3,7 +3,7 @@
   "name": "io.github.manujacks/production-debug",
   "title": "production-debug",
   "description": "Read-only Kubernetes and Linux incident diagnostics: pods, events, logs, DNS, TLS, registries",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "repository": {
     "url": "https://github.com/ManuJacks/production-debug",
     "source": "github"

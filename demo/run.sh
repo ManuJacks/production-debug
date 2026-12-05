@@ -18,7 +18,7 @@
 # Environment:
 #   DEMO_CONTEXT   kubeconfig context to target (required)
 #   DEMO_CONFIRM   non-interactive confirmation; must equal "<context>/production-debug-lab"
-#   DEMO_IMAGE     diagnostic image (default: ghcr.io/manujacks/production-debug:0.4.0)
+#   DEMO_IMAGE     diagnostic image (default: ghcr.io/manujacks/production-debug:0.4.1)
 #   DEMO_OUTPUT    local directory for the incident archive (default: ./incident-output)
 #   DEMO_KEEP=1    skip final cleanup (inspect resources afterwards)
 #   DEMO_PYTHON    python with the `mcp` SDK (default: demo/.venv/bin/python)
@@ -39,7 +39,7 @@ POD="incident-debug"
 SA_USER="system:serviceaccount:${DIAG_NS}:${SA}"
 
 CONTEXT="${DEMO_CONTEXT:-}"
-IMAGE="${DEMO_IMAGE:-ghcr.io/manujacks/production-debug:0.4.0}"
+IMAGE="${DEMO_IMAGE:-ghcr.io/manujacks/production-debug:0.4.1}"
 OUTPUT="${DEMO_OUTPUT:-$ROOT_DIR/incident-output}"
 PYTHON="${DEMO_PYTHON:-$ROOT_DIR/demo/.venv/bin/python}"
 
