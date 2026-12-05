@@ -1,0 +1,17 @@
+production-debug {{ .Chart.AppVersion }} is installed ({{ .Values.environment }}).
+
+Image: {{ include "production-debug.image" . }}
+{{- if not .Values.image.digest }}
+         Not pinned by digest: set image.digest from the release notes.
+{{- end }}
+
+Incident sessions are not part of this release. Open and close them with
+scripts/incident-session.sh from the repository, with your own admin
+credentials:
+
+  scripts/incident-session.sh --env {{ .Values.environment }} start --incident <id> ...
+  scripts/incident-session.sh close --out <dir> --detected-at <time> --recovered-at now
+
+The namespaces debug-system and debug-operator are kept by `helm uninstall`,
+so an open session's pods and evidence are never deleted with the release.
+Delete them yourself once no session is open.

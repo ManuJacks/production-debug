@@ -486,12 +486,25 @@ See [docs/EXERCISES.md](docs/EXERCISES.md) for the exercise objectives and expec
 
 ### Kubernetes
 
-Apply the Kustomize deployment for your cluster:
+Install with Helm, from the signed OCI chart
+([charts/production-debug](charts/production-debug/README.md), [ADR 011](docs/adr/011-helm-chart-for-the-standing-install.md)):
+
+```bash
+helm install production-debug oci://ghcr.io/manujacks/charts/production-debug \
+  --version <version> --namespace kube-system \
+  --set image.digest=sha256:<digest from the release notes>      # production
+# lab: --set environment=lab --set breakglass.enabled=true --set labEgress.enabled=true
+```
+
+Or apply the Kustomize deployment, from which the chart is generated:
 
 ```bash
 kubectl apply -k gitops/clusters/production   # production: no break-glass
 kubectl apply -k gitops/clusters/lab          # lab: adds break-glass (ADR 009)
 ```
+
+The chart installs only the standing platform. Incident sessions are opened
+and closed with `scripts/incident-session.sh`.
 
 Both include the worker registry-trust inspector, which runs alone in the `debug-inspector` namespace ([docs/WORKER_INSPECTOR.md](docs/WORKER_INSPECTOR.md)).
 
@@ -837,7 +850,7 @@ This project is an evolving engineering reference and diagnostic toolkit. Its cu
 - Worked examples for the demo: [PRB](docs/demo/records/PRB-example-crashloop-demo.md), [CHG](docs/demo/records/CHG-example-crashloop-demo.md)
 - [Tooling Outcome Template](docs/procedures/TOOLING_OUTCOME_TEMPLATE.md)
 - [Release Policy](docs/RELEASE_POLICY.md)
-- [Architecture Decision Records](docs/adr/), including [ADR 010: incident sessions](docs/adr/010-incident-sessions-mcp-pod-and-operator-pod.md)
+- [Architecture Decision Records](docs/adr/), including [ADR 010: incident sessions](docs/adr/010-incident-sessions-mcp-pod-and-operator-pod.md) and [ADR 011: the Helm chart](docs/adr/011-helm-chart-for-the-standing-install.md)
 - [Privilege escalation: node access through `node-shell`](docs/procedures/PRIVILEGE_ESCALATION.md)
 - [Privacy Policy](PRIVACY.md)
 

@@ -1,0 +1,76 @@
+# ADR 011: A Helm chart for the standing install, generated from gitops/
+
+- Status: Accepted
+- Date: 2026-12-05
+- Deciders: Maintainers
+- Technical area: packaging, release, safety
+- Builds on: [ADR 009](009-any-namespace-on-demand-and-lab-breakglass.md), [ADR 010](010-incident-sessions-mcp-pod-and-operator-pod.md)
+
+## Context
+
+production-debug installs with `kubectl apply -k gitops/clusters/<env>`.
+That works, but:
+
+- **Upgrades leave objects behind.** `kubectl apply` does not delete objects a
+  new version dropped: the 0.2.0 upgrade needed a manual `kubectl delete
+  clusterrolebinding`. Nothing removes the install as a whole.
+- **Most people expect `helm install`** from a signed OCI chart.
+
+A chart also brings risks that a plain kustomize install does not have:
+
+1. **Values that weaken guardrails.** A value for an admission rule or an
+   RBAC verb lets anyone switch protection off in a values file.
+2. **Per-incident objects in a release.** If Helm owned grants, sessions or
+   node shells, an upgrade could delete an open incident's access, or
+   revive an expired grant.
+3. **Lab break-glass in production.**
+4. **An uninstall during an incident** would delete the session's pods, and
+   the evidence with them.
+5. **Two copies drifting apart:** the chart and `gitops/`, which Flux
+   applies.
+
+## Decision
+
+1. **The chart is generated from `gitops/`.** `scripts/build-helm-chart.py`
+   turns the kustomize manifests into `charts/production-debug/templates`.
+   A test fails if the templates are stale. Another renders the chart for lab
+   and production and requires the same objects as `kubectl kustomize`.
+   CEL whitespace is the only allowed difference, because kustomize
+   re-folds YAML blocks. There is one source, so there is nothing to drift.
+2. **Only safe settings are values:** the image (repository, tag, digest),
+   the grant reaper's schedule, `environment`, and the lab-only switches
+   `breakglass.enabled` and `labEgress`. The admission policies, RBAC verbs
+   and network policies are copied unchanged. The values schema refuses
+   unknown keys, so a value cannot be invented to switch a policy off.
+3. **Production refuses lab settings.** With `environment: production`, the
+   chart fails to render if break-glass or the lab egress is enabled.
+4. **The standing install only.** Namespaces, identities, roles, admission
+   policies, network policies, the grant reaper, the debug pod and the worker
+   inspector. Incident sessions, grants, the operator binding and node shells
+   stay with the scripts, which create and expire them.
+5. **Uninstall never deletes a session.** `debug-system` and `debug-operator`
+   carry `helm.sh/resource-policy: keep`. Delete them by hand once no
+   session is open. The release must live outside the namespaces it
+   creates; the chart refuses those, and `kube-system` is the documented
+   choice.
+6. **Released like the image.** On a version tag, the release workflow
+   pushes the chart to `oci://ghcr.io/manujacks/charts/production-debug`
+   and signs it keylessly with cosign. The chart version must equal the tag.
+7. **Tested on a live cluster in CI.** A kind job installs the chart with lab
+   values and runs the live admission suites, then upgrades and uninstalls
+   it. The suites are the access guard, the operator guard and the grant
+   reaper. CI then checks that no cluster-wide object is left behind.
+   `helm test` is not used. The suites need a person's cluster-admin
+   credentials, which a test pod would have to hold.
+
+## Consequences
+
+- **Two install routes, one source.** Flux on the lab keeps applying
+  `gitops/`. The chart is for clusters that use Helm. Moving Flux to the
+  chart (a `HelmRelease`) would remove the second route, and is left for
+  later.
+- **Moving an existing install to Helm** means adopting objects that
+  `kubectl apply` created. Helm refuses to take over objects it does not
+  own, so the move must be planned. The chart README describes it.
+- **The CEL normalization in the drift test** is the one place where the
+  comparison is not byte-for-byte. It applies only to `expression` fields.

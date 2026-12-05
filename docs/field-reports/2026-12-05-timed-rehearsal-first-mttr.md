@@ -67,10 +67,32 @@ Not in the bundle: the fault was injected 1m40s before it was visible.
 
 | # | Action | Status |
 |---|---|---|
-| 1 | Detect failing CI builds directly: an alert on Jenkins build results (the Jenkins Prometheus plugin), or on agent pods that fail to pull, keyed to events rather than to a pod that lives for one minute. A kubernetes-in-finance change. | Open |
+| 1 | Detect failing CI builds directly: an alert on Jenkins build results (the Jenkins Prometheus plugin), or on agent pods that fail to pull, keyed to events rather than to a pod that lives for one minute. A kubernetes-in-finance change. | Done the same day: [CHG-2026-12-05-ci-detection](https://github.com/ManuJacks/kubernetes-in-finance/blob/main/docs/changes/CHG-2026-12-05-ci-detection.md). See [Follow-up](#follow-up-the-same-rehearsal-with-detection) |
 | 2 | Record the detection source with the time (`close --detected-by`), so time to engage can be split into detection and response. | Open |
 | 3 | In the runbook, verify from a node other than the operator pod's own after restarting containerd, or wait for the console to reconnect. | Open |
 
 MTTR is one sample. It will become meaningful as real incidents and further
 rehearsals are closed with their times. Keep rehearsal bundles apart from
 real incidents when you measure them ([incident-timings.md](../incident-timings.md)).
+
+## Follow-up: the same rehearsal, with detection
+
+kubernetes-in-finance added `CIBuildFailing` (Jenkins build results) and
+`KubeShortLivedPodImagePullFailed` (pods that failed to pull and are gone),
+both tickets. The same fault was then injected the same way, on the
+released 0.4.2 image (`SIM-20261205-09`):
+
+| | Before (`-07`) | After (`-09`) |
+|---|---|---|
+| Detected by | nobody: the aborted build stood in for a person noticing | both alerts, at 05:48:24 |
+| Fault → detected | no alert in 10 minutes | 2m24s (57 s after the build aborted) |
+| Detected → session open | 9m03s | 44 s |
+| **Detected → recovered** | **10m13s** | **1m41s** |
+| **Fault → recovered** | **11m53s** | **4m05s** |
+
+The ticket reached ntfy 32 s after the alerts fired. Fault → recovered is the
+fairest comparison, because both runs start from the same injected fault.
+The response after the notification was scripted, so `-09`'s 44 s is not a
+person's reaction time. The fix proves the detection: from nothing to a
+notification 2m56s after the fault.
+
