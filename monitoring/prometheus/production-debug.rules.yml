@@ -150,7 +150,7 @@ groups:
         labels:
           severity: page
         annotations:
-          summary: 'Incident session {{ $labels.incident }} ends in {{ $value | humanizeDuration }}: run `incident-session.sh close` before then, or its record is lost.'
+          summary: 'Incident session {{ $labels.incident }} ends in {{ $value | humanizeDuration }}: close it now, or its record is lost.'
           runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#session-near-deadline
 
       # The AI is calling tools faster than anyone can read the results.

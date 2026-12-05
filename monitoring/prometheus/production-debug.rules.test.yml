@@ -152,7 +152,7 @@ tests:
               instance: mcp
               incident: SIM-1
             exp_annotations:
-              summary: 'Incident session SIM-1 ends in 10m 0s: run `incident-session.sh close` before then, or its record is lost.'
+              summary: 'Incident session SIM-1 ends in 10m 0s: close it now, or its record is lost.'
               runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#session-near-deadline
 
   - interval: 30s
