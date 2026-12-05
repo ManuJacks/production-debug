@@ -46,8 +46,15 @@
     <div class="card"><h3>The AI only reads</h3><p>The MCP server runs as a read-only identity, granted per incident namespace for a limited time. It has no exec, no pod creation and no Secrets, and admission policies enforce that.</p></div>
     <div class="card"><h3>Every call has an incident</h3><p>Tools refuse to run until an incident ID is set. Every call is logged and redacted, and calls are rate-limited (60 a minute by default).</p></div>
     <div class="card"><h3>The human fixes, on the record</h3><p>An incident session gives the operator a console and root on any node, for the session only. Their commands are recorded.</p></div>
-    <div class="card"><h3>One verified bundle</h3><p>At close, both sides' records and the API server's own audit events go into one bundle. It is redacted, checksummed and verified twice.</p></div>
+    <div class="card"><h3>One verified bundle</h3><p>At close, both sides' records and the API server's own audit events go into one bundle. It is redacted, checksummed and verified twice, and close cross-checks the two records against each other.</p></div>
+    <div class="card"><h3>Run as a service</h3><p>Tool calls feed Prometheus. Two SLOs, burn-rate alerts, and a page before a session's deadline. Incident timings and MTTR come from the bundles.</p></div>
   </div>
+
+  <h2>Install</h2>
+  <p>The standing install is a signed Helm chart. It is generated from the repository's kustomize files and renders the same objects. Incident sessions are opened and closed by a script, never by Helm.</p>
+<pre><code>helm install production-debug oci://ghcr.io/manujacks/charts/production-debug \
+  --version &lt;version&gt; --namespace kube-system \
+  --set image.digest=sha256:&lt;digest from the release notes&gt;</code></pre>
 
   <h2>The MCP server</h2>
   <p>Thirteen tools covering pods, events, logs, DNS, TLS, container registries, worker registry trust, Jenkins, and Azure workload identity. Each declares its read-only, destructive, idempotent and open-world hints. It is published as a signed container image; the server listing is <code>io.github.manujacks/production-debug</code>.</p>
@@ -56,7 +63,7 @@
   ghcr.io/manujacks/production-debug:latest mcp</code></pre>
 
   <h2>Verify what you run</h2>
-  <p>Release images are keyless-signed by the release workflow and carry a CycloneDX SBOM. Check the signature before you rely on an image:</p>
+  <p>Release images and the Helm chart are keyless-signed by the release workflow, and images carry a CycloneDX SBOM. Check the signature before you rely on one (for the chart, <code>ghcr.io/manujacks/charts/production-debug:&lt;version&gt;</code>):</p>
 <pre><code>cosign verify ghcr.io/manujacks/production-debug:&lt;version&gt; \
   --certificate-identity-regexp '^https://github.com/ManuJacks/production-debug/\.github/workflows/publish-container\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com</code></pre>
@@ -66,6 +73,9 @@
     <li><a href="https://github.com/ManuJacks/production-debug#readme">README: run the demo and the MCP server</a></li>
     <li><a href="https://github.com/ManuJacks/production-debug/blob/main/docs/adr/010-incident-sessions-mcp-pod-and-operator-pod.md">ADR 010: incident sessions</a></li>
     <li><a href="https://github.com/ManuJacks/production-debug/blob/main/docs/security/ADR-SEC-001-diagnostic-access-model.md">The diagnostic access model and its residual risks</a></li>
+    <li><a href="https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md">Service level objectives</a> and <a href="https://github.com/ManuJacks/production-debug/blob/main/docs/incident-timings.md">incident timings</a></li>
+    <li><a href="https://github.com/ManuJacks/production-debug/blob/main/docs/field-reports/2026-12-04-incident-session-rehearsal-postmortem.md">Postmortem of the 2026-12-04 rehearsals</a> and <a href="https://github.com/ManuJacks/production-debug/blob/main/docs/field-reports/2026-12-05-timed-rehearsal-first-mttr.md">the first timed rehearsal</a></li>
+    <li><a href="https://github.com/ManuJacks/production-debug/blob/main/docs/adr/011-helm-chart-for-the-standing-install.md">ADR 011: the Helm chart</a></li>
     <li><a href="https://github.com/ManuJacks/production-debug/blob/main/CHANGELOG.md">Changelog</a></li>
   </ul>
 

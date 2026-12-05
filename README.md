@@ -657,7 +657,7 @@ flowchart LR
   con -- "close: one verified bundle" --> bundle["history · session log · node-shell logs<br/>+ MCP debug log · diagnoses"]
 ```
 
-Requirements: the manifests applied (`kubectl apply -k gitops/clusters/<env>`), a toolkit image 0.3.0 or later, and your own admin credentials.
+Requirements: the standing install (the Helm chart or `kubectl apply -k gitops/clusters/<env>`), a toolkit image 0.3.0 or later (0.4.0 for metrics, 0.4.2 for the evidence check and incident times), and your own admin credentials.
 
 ```bash
 # Open: refuses without an incident ID, or as a ServiceAccount.
@@ -670,12 +670,16 @@ scripts/incident-session.sh console      # your tmux workspace in the operator p
 scripts/incident-session.sh status
 
 # Close before the deadline: collect, verify locally, then remove everything.
-scripts/incident-session.sh close --out ./evidence
+# --detected-at and --recovered-at record the incident's times for MTTR.
+scripts/incident-session.sh close --out ./evidence \
+    --detected-at 2026-12-05T04:54:41Z --recovered-at now
 ```
 
 - **The AI** runs in `debug-system/prod-debug-mcp` as `prod-debug-sa`, with only the grants `start` made for this incident (`--grant` per namespace, or lab-only `--breakglass --approved-by <name>` cluster-wide). It can record its diagnosis with `record_diagnosis`; that is an opinion for you, not an action.
 - **You** work in `debug-operator/prod-debug-operator`. One tmux pane follows the AI's debug log, so you see each tool call and its diagnosis as it happens. Your console never depends on the AI's pod. `node-shell <node>` opens a root shell on any node, and `node-shell <node> -- <command>` runs one command there.
 - **The record:** every shell you open appends to one timestamped bash history; the logged shell pane and every node shell record what was on screen. `close` bundles those with the AI's debug log and diagnoses, the API server's own audit events for the session (read from each control-plane node; see `audit/summary.txt` for what the cluster's audit policy records), and `session.json` (who opened and closed it). It verifies the archive twice, in the pod and locally, before ending the session. If the bundle does not verify, nothing is removed.
+- **The evidence check:** before bundling, `close` cross-checks your node-shell sessions against the audit events, and checks that every control plane contributed. The result goes into `session.json`; a gap is warned about and noted, never hidden.
+- **Measured:** the MCP pod's `metrics` container feeds Prometheus. The SLOs, alerts and runbooks are in [docs/SLO.md](docs/SLO.md); a page fires 15 minutes before a session's deadline if it is still open.
 - **Networks that deny by default:** the operator console may connect anywhere (`operator-console-egress`); nothing may connect to it.
 - **Restarting containerd** on a node breaks the exec stream through it. Use `node-shell <node> -- systemd-run --on-active=3 systemctl restart containerd`; if your console drops, `console` reattaches.
 - **Expiry:** the operator grant, both pods, and the AI's grants for the incident all end at `--ttl` (at most 4 h), even if nobody closes the session; the grant reaper removes the operator grant. Collect before then, because the pods' storage ends with them.
@@ -734,7 +738,15 @@ submitted to ServiceNow or any other system.
 
 ### Operational metrics
 
-The project includes KPI reporting functionality intended to support incident-duration and MTTR analysis. Metrics are only as reliable as the timestamps and incident data supplied to the reporting workflow.
+- **Service level:** the incident-session MCP server has SLIs, two SLOs (availability and latency, 30 days), burn-rate alerts and an error budget policy ([docs/SLO.md](docs/SLO.md)).
+- **Incident timings and MTTR:** measured from verified bundles, using the times `close` records ([docs/incident-timings.md](docs/incident-timings.md)):
+
+  ```bash
+  python3 -m production_debug.incident_timings ./evidence/SIM-*.tar.gz
+  ```
+
+  The first timed rehearsal and its follow-up are in the [field report](docs/field-reports/2026-12-05-timed-rehearsal-first-mttr.md).
+- **Script KPIs:** `scripts/kpi_*.sh` report the toolkit scripts' own runs. They are only as reliable as the timestamps the workflow supplies.
 
 ---
 
@@ -813,7 +825,8 @@ This project is an evolving engineering reference and diagnostic toolkit. Its cu
 
 - The general-purpose deployment in `k8s/` and `gitops/` can read node and namespace objects cluster-wide; workload access is granted per incident namespace. See [Security model](#security-model).
 - Bundle redaction is best-effort and does not replace manual review.
-- Session logs, bash history and the MCP debug log are not immutable or tamper-proof.
+- Session logs, bash history and the MCP debug log are not immutable or tamper-proof. A bundle changed after `close` is detected by comparing it with the fingerprint recorded at close, but not if both are rewritten.
+- MTTR rests on a handful of lab rehearsals so far, and the 30-day SLOs on sessions from a few days.
 - Azure identity configuration detection does not prove successful authentication.
 - Synthetic exercises model selected failure modes and do not reproduce every production condition.
 - Network diagnostics depend on the capabilities and policies of the target environment.
@@ -821,7 +834,9 @@ This project is an evolving engineering reference and diagnostic toolkit. Its cu
 
 **Roadmap (not implemented):**
 
-- Signed incident bundles (today: SHA-256 fingerprint only).
+- Signed incident bundles (today: SHA-256 fingerprint, checked against the one recorded at close).
+- Flux installing the Helm chart (a `HelmRelease`) instead of the kustomize files, leaving one install route.
+- Load testing the MCP server against its rate limit and latency SLO.
 - Build-provenance attestation for published images.
 - Signed or append-only storage for the MCP debug log and operator session records (today: files in the pods, collected into the bundle at close).
 - End-to-end coverage for scenarios beyond `01-crashloop`.
