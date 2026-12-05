@@ -63,7 +63,7 @@
   ghcr.io/manujacks/production-debug:latest mcp</code></pre>
 
   <h2>Verify what you run</h2>
-  <p>Release images and the Helm chart are keyless-signed by the release workflow, and images carry a CycloneDX SBOM. Check the signature before you rely on one (for the chart, <code>ghcr.io/manujacks/charts/production-debug:&lt;version&gt;</code>):</p>
+  <p>Release images and the Helm chart are keyless-signed by the release workflow and carry signed build provenance; images also carry a signed CycloneDX SBOM attestation (from 0.5.1, <code>gh attestation verify</code> and <code>cosign verify-attestation</code>). Check the signature before you rely on one (for the chart, <code>ghcr.io/manujacks/charts/production-debug:&lt;version&gt;</code>):</p>
 <pre><code>cosign verify ghcr.io/manujacks/production-debug:&lt;version&gt; \
   --certificate-identity-regexp '^https://github.com/ManuJacks/production-debug/\.github/workflows/publish-container\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com</code></pre>

@@ -156,10 +156,10 @@ Definition of done:
 
 Status:
 
-- PARTIAL: Actions in `kpi-publish.yml` are pinned to commit SHAs; `ci.yml` and `publish-container.yml` still use version tags.
+- COMPLETE: Actions in every workflow are pinned to commit SHAs.
 - COMPLETE: `dependency-audit` CI job added (`pip-audit` on every push).
-- COMPLETE: Container image signing and SBOM attachment are configured in `.github/workflows/publish-container.yml`.
-- Remaining: signed build-provenance attestation; it is distinct from signing the image or attaching an SBOM.
+- COMPLETE: Container image and Helm chart signing are configured in `.github/workflows/publish-container.yml`.
+- COMPLETE (0.5.1): signed SLSA build provenance for the image and the chart, and the SBOM as a signed attestation. Consumers verify with `gh attestation verify` and `cosign verify-attestation` (README, "Verify what you run").
 
 ### Feature: Stronger build integrity controls
 
