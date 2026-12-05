@@ -16,9 +16,11 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from typing import Any
 
 try:
@@ -675,7 +677,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def jenkins_get_job_info_impl(
-    jenkins_url: str = "http://jenkins.kif.io:8080",
+    jenkins_url: str | None = None,
     job_name: str | None = None,
     build_id: str | int | None = None,
     timeout_sec: int = 10,
@@ -685,6 +687,13 @@ def jenkins_get_job_info_impl(
     Uses an HTTP GET from the standard library; no subprocess is started, so
     credentials only ever travel in the request's Authorization header.
     """
+    if jenkins_url is None:
+        jenkins_url = os.environ.get("JENKINS_URL", "").strip() or None
+    if jenkins_url is None:
+        return {
+            "status": "error",
+            "error": "No Jenkins controller: pass jenkins_url or set JENKINS_URL",
+        }
     if not isinstance(jenkins_url, str) or not (
         jenkins_url.startswith("http://") or jenkins_url.startswith("https://")
     ):
@@ -781,6 +790,46 @@ DIAGNOSIS_DIR_ENV = "PRODUCTION_DEBUG_DIAGNOSIS_DIR"
 DEFAULT_DIAGNOSIS_DIR = "/tmp/incident-bundle/mcp"
 # Also a valid Kubernetes label value, so the same ID labels the session pods.
 INCIDENT_ID_REGEX = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$")
+RATE_LIMIT_ENV = "PRODUCTION_DEBUG_MAX_CALLS_PER_MINUTE"
+DEFAULT_MAX_CALLS_PER_MINUTE = 60
+MAX_CALLS_PER_MINUTE_CEILING = 600
+
+
+class RateLimiter:
+    """Sliding-window limit on tool calls, across all tools.
+
+    A model in a loop can call tools faster than anyone reads the results,
+    and every call reaches the Kubernetes API server, a registry or Jenkins.
+    Past the limit a call is refused, not queued, and the refusal is logged.
+    """
+
+    def __init__(self, max_calls: int, window_sec: float = 60.0) -> None:
+        self.max_calls = max_calls
+        self.window_sec = window_sec
+        self._calls: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def allow(self, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            while self._calls and now - self._calls[0] >= self.window_sec:
+                self._calls.popleft()
+            if len(self._calls) >= self.max_calls:
+                return False
+            self._calls.append(now)
+            return True
+
+
+def max_calls_per_minute() -> int:
+    """The limit from the environment: 1 to 600, else the default of 60."""
+    raw = os.environ.get(RATE_LIMIT_ENV, "").strip()
+    if raw.isdigit() and 1 <= int(raw) <= MAX_CALLS_PER_MINUTE_CEILING:
+        return int(raw)
+    return DEFAULT_MAX_CALLS_PER_MINUTE
+
+
+RATE_LIMITER = RateLimiter(max_calls_per_minute())
+
 NO_INCIDENT_MESSAGE = (
     f"No incident: set {INCIDENT_ID_ENV} (letters, digits, '.', '_' or '-', "
     "at most 63 characters) before starting the server. Every diagnostic "
@@ -906,6 +955,16 @@ def incident_tool(name: str):
                 result: dict[str, Any] = {
                     "status": "error",
                     "error": NO_INCIDENT_MESSAGE,
+                }
+            elif not RATE_LIMITER.allow():
+                result = {
+                    "status": "error",
+                    "error": (
+                        f"Rate limit: more than {RATE_LIMITER.max_calls} tool calls "
+                        f"in {RATE_LIMITER.window_sec:.0f} seconds. Wait, and call "
+                        f"less often; the operator can raise {RATE_LIMIT_ENV}."
+                    ),
+                    "incident_id": incident,
                 }
             else:
                 try:
@@ -1303,7 +1362,11 @@ def probe_registry_v2(
 
 @_decorator_source.tool(
     name="jenkins_get_job_info",
-    description="Read-only: fetch Jenkins job or build metadata with an HTTP GET; never issues a Jenkins mutation.",
+    description=(
+        "Read-only: fetch Jenkins job or build metadata with an HTTP GET; never "
+        "issues a Jenkins mutation. The controller is jenkins_url, or JENKINS_URL "
+        "when it is omitted; there is no built-in default."
+    ),
     annotations={
         "title": "Jenkins Job Info",
         "readOnlyHint": True,
@@ -1314,7 +1377,7 @@ def probe_registry_v2(
 )
 @incident_tool("jenkins_get_job_info")
 def jenkins_get_job_info(
-    jenkins_url: str = "http://jenkins.kif.io:8080",
+    jenkins_url: str | None = None,
     job_name: str | None = None,
     build_id: str | int | None = None,
     timeout_sec: int = 10,

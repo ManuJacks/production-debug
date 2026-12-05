@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>production-debug: Kubernetes incident diagnostics that cannot make things worse</title>
+<meta name="description" content="Read-only Kubernetes and Linux incident diagnostics, with an MCP server for AI assistants, incident sessions, and verified incident bundles.">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self'">
+<link rel="canonical" href="https://manujacks.github.io/production-debug/">
+<style>
+  :root { color-scheme: light dark; --fg: #1d2330; --muted: #5b6475; --bg: #fbfbfa; --card: #ffffff; --line: #e3e5e8; --accent: #1f5fbf; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #e6e8ec; --muted: #a2a9b6; --bg: #14171c; --card: #1b1f26; --line: #2c323c; --accent: #7fb0ff; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 17px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
+  main { max-width: 52rem; margin: 0 auto; padding: 3rem 1.25rem 4rem; }
+  h1 { font-size: 2.1rem; line-height: 1.2; margin: 0 0 .5rem; letter-spacing: -.01em; }
+  h2 { font-size: 1.25rem; margin: 2.5rem 0 .75rem; }
+  p.lead { font-size: 1.2rem; color: var(--muted); margin: 0 0 1.5rem; }
+  a { color: var(--accent); }
+  .links { display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; margin: 0 0 1rem; padding: 0; list-style: none; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 1rem; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 1rem 1.1rem; }
+  .card h3 { margin: 0 0 .35rem; font-size: 1rem; }
+  .card p { margin: 0; color: var(--muted); font-size: .95rem; }
+  pre { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: .9rem 1rem; overflow-x: auto; font-size: .85rem; line-height: 1.45; }
+  code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .9rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>production-debug</h1>
+  <p class="lead">How do you debug production without making production worse? Read what you need, and be unable to change what you should not.</p>
+  <ul class="links">
+    <li><a href="https://github.com/ManuJacks/production-debug">Source code</a></li>
+    <li><a href="https://github.com/ManuJacks/production-debug/releases">Releases</a></li>
+    <li><a href="https://github.com/ManuJacks/production-debug/blob/main/SECURITY.md">Security policy</a></li>
+    <li><a href="https://github.com/ManuJacks/production-debug/blob/main/PRIVACY.md">Privacy policy</a></li>
+    <li><a href="https://github.com/ManuJacks/production-debug/blob/main/LICENSE">MIT licence</a></li>
+  </ul>
+
+  <p>A Kubernetes incident-diagnostics toolkit: a least-privilege diagnostic pod, a read-only evidence collector, a redacted and verifiable incident bundle, and an MCP server that lets an AI assistant investigate without being able to change anything.</p>
+
+  <h2>What it guarantees</h2>
+  <div class="grid">
+    <div class="card"><h3>The AI only reads</h3><p>The MCP server runs as a read-only identity, granted per incident namespace for a limited time. It has no exec, no pod creation and no Secrets, and admission policies enforce that.</p></div>
+    <div class="card"><h3>Every call has an incident</h3><p>Tools refuse to run until an incident ID is set. Every call is logged and redacted, and calls are rate-limited (60 a minute by default).</p></div>
+    <div class="card"><h3>The human fixes, on the record</h3><p>An incident session gives the operator a console and root on any node, for the session only. Their commands are recorded.</p></div>
+    <div class="card"><h3>One verified bundle</h3><p>At close, both sides' records and the API server's own audit events go into one bundle. It is redacted, checksummed and verified twice.</p></div>
+  </div>
+
+  <h2>The MCP server</h2>
+  <p>Thirteen tools covering pods, events, logs, DNS, TLS, container registries, worker registry trust, Jenkins, and Azure workload identity. Each declares its read-only, destructive, idempotent and open-world hints. It is published as a signed container image; the server listing is <code>io.github.manujacks/production-debug</code>.</p>
+<pre><code>docker run --rm -i \
+  -e PRODUCTION_DEBUG_INCIDENT_ID=INC-1234 \
+  ghcr.io/manujacks/production-debug:latest mcp</code></pre>
+
+  <h2>Verify what you run</h2>
+  <p>Release images are keyless-signed by the release workflow and carry a CycloneDX SBOM. Check the signature before you rely on an image:</p>
+<pre><code>cosign verify ghcr.io/manujacks/production-debug:&lt;version&gt; \
+  --certificate-identity-regexp '^https://github.com/ManuJacks/production-debug/\.github/workflows/publish-container\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com</code></pre>
+
+  <h2>Read more</h2>
+  <ul>
+    <li><a href="https://github.com/ManuJacks/production-debug#readme">README: run the demo and the MCP server</a></li>
+    <li><a href="https://github.com/ManuJacks/production-debug/blob/main/docs/adr/010-incident-sessions-mcp-pod-and-operator-pod.md">ADR 010: incident sessions</a></li>
+    <li><a href="https://github.com/ManuJacks/production-debug/blob/main/docs/security/ADR-SEC-001-diagnostic-access-model.md">The diagnostic access model and its residual risks</a></li>
+    <li><a href="https://github.com/ManuJacks/production-debug/blob/main/CHANGELOG.md">Changelog</a></li>
+  </ul>
+
+  <footer>production-debug is open source under the MIT licence. Report a vulnerability as the <a href="https://github.com/ManuJacks/production-debug/blob/main/SECURITY.md">security policy</a> describes.</footer>
+</main>
+</body>
+</html>
