@@ -8,7 +8,7 @@
     "url": "https://github.com/ManuJacks/production-debug",
     "source": "github"
   },
-  "websiteUrl": "https://github.com/ManuJacks/production-debug#run-the-mcp-server-locally",
+  "websiteUrl": "https://manujacks.github.io/production-debug/",
   "packages": [
     {
       "registryType": "oci",
@@ -29,6 +29,11 @@
           "isRequired": false
         },
         {
+          "name": "JENKINS_URL",
+          "description": "Jenkins controller for jenkins_get_job_info when the call gives no jenkins_url (optional; there is no built-in default)",
+          "isRequired": false
+        },
+        {
           "name": "JENKINS_USER",
           "description": "Jenkins user for jenkins_get_job_info (optional)",
           "isRequired": false
@@ -38,6 +43,11 @@
           "description": "Jenkins API token for jenkins_get_job_info (optional)",
           "isRequired": false,
           "isSecret": true
+        },
+        {
+          "name": "PRODUCTION_DEBUG_MAX_CALLS_PER_MINUTE",
+          "description": "Rate limit on tool calls, across all tools: 1 to 600 (default 60). Calls past it are refused and logged.",
+          "isRequired": false
         }
       ]
     }

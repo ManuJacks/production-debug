@@ -61,3 +61,18 @@ def test_package_version_matches_pyproject():
     from production_debug import __version__
 
     assert __version__ == PYPROJECT["project"]["version"]
+
+
+def test_homepage_is_the_project_page_and_links_back():
+    url = SERVER_JSON["websiteUrl"]
+    assert url == "https://manujacks.github.io/production-debug/"
+    assert PYPROJECT["project"]["urls"]["Homepage"] == url
+    page = (Path(__file__).resolve().parents[1] / "docs" / "index.html").read_text()
+    assert f'<link rel="canonical" href="{url}">' in page
+    repo = "https://github.com/ManuJacks/production-debug"
+    assert f'href="{repo}"' in page
+    for doc in ("SECURITY.md", "PRIVACY.md", "LICENSE"):
+        assert f'href="{repo}/blob/main/{doc}"' in page
+    # Served as-is: no Jekyll, no external resources.
+    assert (Path(__file__).resolve().parents[1] / "docs" / ".nojekyll").exists()
+    assert "default-src 'none'" in page

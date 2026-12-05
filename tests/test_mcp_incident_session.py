@@ -312,3 +312,70 @@ def test_every_tool_declares_all_four_hints_in_its_decorator():
     for name, ann in found.items():
         for hint in HINTS:
             assert type(ann.get(hint)) is bool, f"{name}: {hint}"
+
+
+class TestRateLimit:
+    def test_window_allows_then_refuses_then_recovers(self):
+        limiter = server.RateLimiter(3, window_sec=60)
+        assert [limiter.allow(now=t) for t in (0, 1, 2, 3)] == [
+            True,
+            True,
+            True,
+            False,
+        ]
+        assert limiter.allow(now=60.5)  # the first call left the window
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("", 60),
+            ("10", 10),
+            ("600", 600),
+            ("601", 60),
+            ("0", 60),
+            ("-5", 60),
+            ("x", 60),
+        ],
+    )
+    def test_limit_from_environment(self, monkeypatch, raw, expected):
+        monkeypatch.setenv(server.RATE_LIMIT_ENV, raw)
+        assert server.max_calls_per_minute() == expected
+
+    def test_tool_call_past_the_limit_is_refused_and_logged(
+        self, monkeypatch, fresh_log
+    ):
+        monkeypatch.setenv(INCIDENT_ID_ENV, "SIM-1")
+        server.RATE_LIMITER = server.RateLimiter(1)
+        calls = []
+        monkeypatch.setattr(
+            server,
+            "k8s_list_pods_impl",
+            lambda *a, **k: calls.append(1) or {"status": "success"},
+        )
+        assert k8s_list_pods("default")["status"] == "success"
+        refused = k8s_list_pods("default")
+        assert refused["status"] == "error"
+        assert refused["error"].startswith("Rate limit: more than 1 tool calls")
+        assert refused["incident_id"] == "SIM-1"
+        assert calls == [1]  # the refused call never reached the handler
+        logged = [line["result"].get("error", "") for line in _log_lines(fresh_log)]
+        assert any(e.startswith("Rate limit") for e in logged)
+
+
+class TestJenkinsUrl:
+    def test_no_built_in_controller(self, monkeypatch):
+        monkeypatch.delenv("JENKINS_URL", raising=False)
+        res = server.jenkins_get_job_info_impl()
+        assert res == {
+            "status": "error",
+            "error": "No Jenkins controller: pass jenkins_url or set JENKINS_URL",
+        }
+        default = inspect.signature(server.jenkins_get_job_info).parameters[
+            "jenkins_url"
+        ]
+        assert default.default is None
+
+    def test_jenkins_url_from_environment(self, monkeypatch):
+        monkeypatch.setenv("JENKINS_URL", "ftp://not-http")
+        res = server.jenkins_get_job_info_impl()
+        assert "must start with http://" in res["error"]

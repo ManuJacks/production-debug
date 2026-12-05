@@ -4,6 +4,9 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+- Security: the MCP server limits tool calls to 60 a minute across all tools (`PRODUCTION_DEBUG_MAX_CALLS_PER_MINUTE`, 1 to 600). A model in a loop could otherwise call tools far faster than anyone reads the results, and every call reaches the API server, a registry or Jenkins. A call past the limit is refused, not queued, and is logged like any other.
+- Change: `jenkins_get_job_info` has no built-in controller. It used `http://jenkins.kif.io:8080`, an example host that scanners report as a real endpoint. Pass `jenkins_url` or set `JENKINS_URL`; with neither, the tool says so. **Upgrade:** callers that relied on the old default must pass the URL.
+- Docs: a project page at https://manujacks.github.io/production-debug/ (`docs/index.html`, served by GitHub Pages). It is the homepage in `server.json` and `pyproject.toml` and links back to the repository, the security and privacy policies, and the signature check.
 - Fix: `record_diagnosis` declares its four tool hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) as a dict literal in its decorator, like every other tool. The running server already advertised them, but source scanners that do not resolve names (M8ven, OpenAI's directory) graded the tool as having none. A test now reads each tool's decorator the same way and requires all four hints as booleans.
 - Tests: `scripts/test-operator-guard.sh` waits until each policy denies a known-bad request before running its cases, as `test-access-guard.sh` already did. Without the wait, a policy applied seconds earlier could let the first cases through: a flaky CI failure, not a policy gap. `test-access-guard.sh` had the same wait, but it never saw a denial: under `pipefail`, the denied `kubectl` failed the `| grep -q` pipe, so it always slept the full 30 s. Both now capture the output first.
 
