@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+- Docs: ADR 011 amended. kubernetes-in-finance's Flux now installs the chart on its lab, pinned by digest with the signature verified, and the ADR's claim that Flux applied `gitops/` there before is corrected (it was applied by hand). README: how to install with Flux; the roadmap item is removed.
+
 ## [0.5.1] - 2026-12-05
 
 - Release supply chain: the image's CycloneDX SBOM is now a signed attestation (`cosign attest --type cyclonedx`), not an unsigned attachment that anyone able to push to the package could replace. The image and the Helm chart also get signed SLSA build provenance (`actions/attest-build-provenance`), verifiable with `gh attestation verify`. Docs that said workflows were not all pinned to commit SHAs are corrected: all are.

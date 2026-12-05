@@ -65,12 +65,33 @@ A chart also brings risks that a plain kustomize install does not have:
 
 ## Consequences
 
-- **Two install routes, one source.** Flux on the lab keeps applying
-  `gitops/`. The chart is for clusters that use Helm. Moving Flux to the
-  chart (a `HelmRelease`) would remove the second route, and is left for
-  later.
+- **Two install routes, one source.** `gitops/` (kustomize) and the chart
+  render the same objects. On the KIF lab the second route was removed on
+  2026-12-05 (amendment below).
 - **Moving an existing install to Helm** means adopting objects that
   `kubectl apply` created. Helm refuses to take over objects it does not
   own, so the move must be planned. The chart README describes it.
 - **The CEL normalization in the drift test** is the one place where the
   comparison is not byte-for-byte. It applies only to `expression` fields.
+
+## Amendment, 2026-12-05: Flux installs the chart on the KIF lab
+
+This ADR said Flux applied `gitops/` on the lab. That was wrong: KIF's Flux
+never managed production-debug, which was applied by hand with
+`kubectl apply -k gitops/clusters/lab`. That left drift and a dead standing
+pod that nobody saw.
+
+Since kubernetes-in-finance CHG-2026-12-05-flux-production-debug, Flux's
+helm-controller installs this chart on the lab:
+
+- an `OCIRepository` pins the chart by digest and fetches it only if this
+  repository's release workflow signed it on a version tag (a wrong
+  identity was shown to be refused);
+- a `HelmRelease` installs it into `kube-system` with the lab values and the
+  image by digest, with drift detection (a hand edit was put back);
+- the 35 objects already on the lab were adopted in place, by labelling and
+  annotating them for the release first, as the chart README describes.
+
+A release reaches the lab as a KIF pull request that changes the two
+digests. `kubectl apply -k gitops/clusters/lab` is no longer used there.
+
