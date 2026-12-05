@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-05
+
 - SLOs and metrics for the incident-session MCP server (`docs/SLO.md`):
   - **Outcomes:** every tool call's debug-log line now carries an `outcome`: `ok`, `target_failed`, `invalid_input`, `refused`, `rate_limited`, `timeout`, `error` or `exception`. Only `timeout`, `error` and `exception` count against the SLO: a failing target is a correct answer, and invalid or refused calls are the caller's.
   - **Metrics:** a `metrics` container in the MCP pod (`python -m production_debug.metrics`, standard library only) follows that log and serves Prometheus metrics on port 9464. It mounts the log read-only, and an empty directory over the token path keeps the pod's ServiceAccount token out of it. The MCP pod's default container is `mcp`.
