@@ -4,6 +4,9 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-05
+
+- Release supply chain: the image's CycloneDX SBOM is now a signed attestation (`cosign attest --type cyclonedx`), not an unsigned attachment that anyone able to push to the package could replace. The image and the Helm chart also get signed SLSA build provenance (`actions/attest-build-provenance`), verifiable with `gh attestation verify`. Docs that said workflows were not all pinned to commit SHAs are corrected: all are.
 - `scripts/test-access-guard.sh` no longer re-applies a bare `debug-inspector` namespace when one is installed. Doing so replaced the namespace's last-applied configuration and dropped its `app.kubernetes.io/part-of` label, which showed up as drift in `kubectl diff` after the 0.5.0 rehearsal. It now creates the namespace only when it is missing.
 
 ## [0.5.0] - 2026-12-05

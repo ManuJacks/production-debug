@@ -32,17 +32,17 @@ Behavior-impacting changes must update `CHANGELOG.md` with:
 2. `CHANGELOG.md` updated
 3. Docs updated for any user-visible behavior
 4. Version updated/tagged according to semantic versioning
-5. For container releases, verify the published image signature and confirm that its SBOM is attached. A signed build-provenance attestation is not currently published by the configured workflow.
+5. For container releases, verify by digest, for the image and the Helm chart: the signature (`cosign verify`), the build provenance (`gh attestation verify oci://<ref>@<digest> --owner ManuJacks`), and for the image the signed SBOM (`cosign verify-attestation --type cyclonedx`). Releases before 0.5.1 have an attached, unsigned SBOM and no provenance.
 6. **Rehearse the exact release before announcing it.** After the tag's image is published, run one incident session on a live cluster with that image, by digest. Use the change's own feature, at realistic timing: for example, the AI calling tools as soon as the session opens. Only then publish the release notes. If the rehearsal fails, cut a patch release and mark the failed release's notes as superseded. This rule comes from the 2026-12-04 postmortem, action 3. It caught a 0.3.0 fault (audit events lost to NUL bytes) and a 0.4.0 fault (SLIs blind to calls made before the first scrape). Both passed CI and release-candidate tests.
 
 ## Supply chain controls
 
-- Third-party GitHub Actions in `kpi-publish.yml` are pinned to immutable commit SHAs. Other workflows still use version tags; pin them before claiming repository-wide immutability.
+- Third-party GitHub Actions in every workflow are pinned to immutable commit SHAs.
 - Dependency vulnerability scanning runs in CI on every push via `pip-audit`.
-- The container publish workflow signs the published image and attaches a CycloneDX SBOM to it.
+- The container publish workflow signs the published image and the Helm chart (keyless, cosign), attests the image's CycloneDX SBOM as a signed in-toto attestation, and publishes SLSA build provenance for both (`actions/attest-build-provenance`) to the registry and GitHub's attestation store.
 - The KPI publishing workflow includes a SHA256 manifest for its KPI output artifacts.
-- A separate signed build-provenance attestation is not currently configured; do not describe the SBOM attachment or image signature as an attestation.
-- Verify the published image signature and attached SBOM by immutable image digest before relying on them.
+- From 0.5.1. Earlier releases have only the signature and an attached, unsigned SBOM; do not describe those as attested.
+- Verify the signature, provenance and SBOM by immutable digest before relying on them.
 
 ## Third-party artifact policy
 

@@ -144,7 +144,16 @@ cosign verify ghcr.io/manujacks/production-debug@<digest> \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-This command was run with cosign v3.1.4 against the `latest` digest on 2026-11-21 and verified the signature, the transparency-log entry and the certificate chain. Pre-release `-rc` images were pushed manually for testing and are **not** signed. Build-provenance attestation is not implemented.
+This command was run with cosign v3.1.4 against the `latest` digest on 2026-11-21 and verified the signature, the transparency-log entry and the certificate chain. Pre-release `-rc` images were pushed manually for testing and are **not** signed.
+
+From 0.5.1, each release image and Helm chart also has signed SLSA build provenance, and the image's SBOM is a signed attestation rather than an attachment:
+
+```bash
+gh attestation verify oci://ghcr.io/manujacks/production-debug@<digest> --owner ManuJacks
+cosign verify-attestation ghcr.io/manujacks/production-debug@<digest> --type cyclonedx \
+  --certificate-identity-regexp 'https://github.com/ManuJacks/production-debug/.github/workflows/publish-container.yml@.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
 
 ---
 
@@ -837,7 +846,6 @@ This project is an evolving engineering reference and diagnostic toolkit. Its cu
 - Signed incident bundles (today: SHA-256 fingerprint, checked against the one recorded at close).
 - Flux installing the Helm chart (a `HelmRelease`) instead of the kustomize files, leaving one install route.
 - Load testing the MCP server against its rate limit and latency SLO.
-- Build-provenance attestation for published images.
 - Signed or append-only storage for the MCP debug log and operator session records (today: files in the pods, collected into the bundle at close).
 - End-to-end coverage for scenarios beyond `01-crashloop`.
 

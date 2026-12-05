@@ -10,6 +10,7 @@ permissions:
   contents: read
   packages: write
   id-token: write
+  attestations: write   # build provenance (actions/attest-build-provenance)
 
 env:
   REGISTRY: ghcr.io
@@ -71,13 +72,28 @@ jobs:
           format: 'cyclonedx-json'
           output-file: 'production-debug.sbom.json'
 
-      - name: Attach SBOM to Container Image with Cosign
+      # A signed attestation, not an attachment: `cosign attach sbom` stored
+      # the SBOM unsigned, so anyone who could push to the package could
+      # replace it. Verify with `cosign verify-attestation --type cyclonedx`.
+      - name: Attest the SBOM with Cosign (keyless, signed)
         run: |
-          cosign attach sbom --sbom production-debug.sbom.json "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build-push.outputs.digest }}"
+          cosign attest --yes --type cyclonedx \
+            --predicate production-debug.sbom.json \
+            "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build-push.outputs.digest }}"
+
+      # SLSA build provenance: which workflow, commit and runner built this
+      # digest. Verify with `gh attestation verify`.
+      - name: Attest build provenance for the image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build-push.outputs.digest }}
+          push-to-registry: true
 
       # Releases only: the Helm chart, as a signed OCI artifact beside the
       # image (charts/production-debug, generated from gitops/).
       - name: Package, push and sign the Helm chart
+        id: chart
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -97,3 +113,13 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no chart digest"; exit 1; }
           cosign sign --yes "$REGISTRY/$owner/charts/production-debug@$digest"
           echo "chart: oci://$REGISTRY/$owner/charts/production-debug:$version@$digest" >> "$GITHUB_STEP_SUMMARY"
+          echo "name=$REGISTRY/$owner/charts/production-debug" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance for the Helm chart
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ${{ steps.chart.outputs.name }}
+          subject-digest: ${{ steps.chart.outputs.digest }}
+          push-to-registry: true
