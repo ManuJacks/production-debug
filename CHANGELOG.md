@@ -4,6 +4,9 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-05
+
+- Fix: the SLIs missed every tool call made before Prometheus first scraped a session's MCP pod, and the AI usually calls tools within seconds of a session opening. A counter whose first sample is already above 0 shows Prometheus no increase. Found by running a session on the released 0.4.0 image before announcing it, which is action 3 of the 2026-12-04 postmortem: 10 calls, and the SLIs showed none. The metrics exporter now shows every counter at 0 in Prometheus's first scrape, identified by its `User-Agent`, so the calls already made appear one scrape later as a visible increase. Other readers always get current values.
 ## [0.4.0] - 2026-12-05
 
 - SLOs and metrics for the incident-session MCP server (`docs/SLO.md`):

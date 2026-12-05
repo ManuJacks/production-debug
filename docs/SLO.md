@@ -204,6 +204,6 @@ single exception to "no broad entities"
 
 ## Known limits
 
-- **Calls in the first scrape interval.** A call made before Prometheus's first scrape of a new session is counted in the series' starting value, which `increase()` does not see. Sessions start with setup, so this is rare, but the bundle's debug log remains the complete record.
+- **Calls before the first scrape.** A counter whose first sample is already above 0 shows Prometheus no increase. The AI starts calling tools seconds after a session opens, usually before Prometheus has discovered the pod: on the released 0.4.0 image every call of a test session was missed this way. Since 0.4.1, the first scrape by Prometheus (`User-Agent: Prometheus/…`) shows every counter at 0, and the calls already made appear one scrape later. Other readers always get current values. If Prometheus restarts during a session, calls before its first scrape are still missed; the bundle's debug log remains the complete record.
 - **Counts are approximate; ratios are not.** `increase()` extrapolates when a series starts inside its window, as every session's series do. On the lab, 21 calls read as 37 in `valid_increase5m`. The minimum-call guards are therefore approximate thresholds. The error ratios are unaffected, because both sides of the ratio are extrapolated alike.
 - **The SLIs measure the server, not the AI's judgement.** A correct call that leads to a wrong conclusion is good here. Diagnosis quality is judged in the postmortem, against `diagnoses.jsonl`.

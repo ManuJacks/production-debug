@@ -232,3 +232,62 @@ def test_tools_match_the_server():
     import mcp.server as server
 
     assert set(m.TOOLS) == set(server._TOOLS)
+
+
+def test_prometheus_first_scrape_is_a_zero_baseline():
+    """Calls made before the first scrape must still show as an increase."""
+    metrics = m.Metrics(incident="SIM-1", expires=1796424460.0)
+    for line in (call(), call(outcome="error"), json.dumps({"event": "diagnosis"})):
+        metrics.observe_line(line)
+    # A person reading the metrics gets real values and does not use it up.
+    manual = samples(metrics.scrape(prometheus=False))
+    assert (
+        manual['production_debug_tool_calls_total{tool="k8s_list_pods",outcome="ok"}']
+        == 1
+    )
+    first = samples(metrics.scrape(prometheus=True))
+    counters = {
+        k: v
+        for k, v in first.items()
+        if k.startswith(("production_debug_tool_call", "production_debug_diagnoses"))
+    }
+    assert counters and set(counters.values()) == {0}
+    # Gauges are not counters: they are true from the start.
+    assert first["production_debug_session_expires_timestamp_seconds"] == 1796424460
+    second = samples(metrics.scrape(prometheus=True))
+    assert (
+        second['production_debug_tool_calls_total{tool="k8s_list_pods",outcome="ok"}']
+        == 1
+    )
+    assert (
+        second[
+            'production_debug_tool_calls_total{tool="k8s_list_pods",outcome="error"}'
+        ]
+        == 1
+    )
+    assert second["production_debug_diagnoses_total"] == 1
+
+
+def test_http_baseline_follows_the_prometheus_user_agent():
+    metrics = m.Metrics()
+    metrics.observe_line(call())
+    server = ThreadingHTTPServer(("127.0.0.1", 0), m.make_handler(metrics))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/metrics"
+    ok = 'outcome="ok"} '
+
+    def get(agent):
+        req = urllib.request.Request(url, headers={"User-Agent": agent})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            text = resp.read().decode()
+        return next(
+            line for line in text.splitlines() if 'tool="k8s_list_pods",' + ok in line
+        )
+
+    try:
+        assert get("curl/8").endswith(" 1")
+        assert get("Prometheus/3.16.0").endswith(" 0")
+        assert get("Prometheus/3.16.0").endswith(" 1")
+    finally:
+        server.shutdown()
+        server.server_close()
