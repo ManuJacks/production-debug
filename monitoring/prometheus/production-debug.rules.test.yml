@@ -1,0 +1,195 @@
+---
+# promtool test rules monitoring/prometheus/production-debug.rules.test.yml
+rule_files:
+  - production-debug.rules.yml
+
+evaluation_interval: 30s
+
+tests:
+  # A third of the calls fail during a session: page.
+  - interval: 30s
+    input_series:
+      - series: 'production_debug_tool_calls_total{job="production-debug-mcp",instance="mcp",tool="k8s_list_pods",outcome="ok"}'
+        values: '0+1x60'
+      - series: 'production_debug_tool_calls_total{job="production-debug-mcp",instance="mcp",tool="k8s_get_events",outcome="error"}'
+        values: '0+0.5x60'
+    promql_expr_test:
+      - expr: sli:production_debug_availability:error_ratio_rate30m
+        eval_time: 30m
+        exp_samples:
+          - labels: 'sli:production_debug_availability:error_ratio_rate30m'
+            value: 0.3333333333333333
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ProductionDebugToolCallsFailing
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: 'production-debug: 33.33% of tool calls in the last 30 minutes failed (SLO 99%).'
+              runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#tool-calls-failing
+
+  # A failing target is a correct answer: every registry probe reports a
+  # broken registry, and nothing alerts. The exporter publishes every outcome
+  # from 0 (production_debug/metrics.py), so the error series exists.
+  - interval: 30s
+    input_series:
+      - series: 'production_debug_tool_calls_total{job="production-debug-mcp",instance="mcp",tool="probe_registry_v2",outcome="error"}'
+        values: '0x60'
+      - series: 'production_debug_tool_calls_total{job="production-debug-mcp",instance="mcp",tool="probe_registry_v2",outcome="target_failed"}'
+        values: '0+1x60'
+      - series: 'production_debug_tool_calls_total{job="production-debug-mcp",instance="mcp",tool="probe_registry_v2",outcome="invalid_input"}'
+        values: '0+1x60'
+      - series: 'production_debug_tool_calls_total{job="production-debug-mcp",instance="mcp",tool="probe_registry_v2",outcome="refused"}'
+        values: '0+1x60'
+    promql_expr_test:
+      - expr: sli:production_debug_availability:error_ratio_rate30m
+        eval_time: 30m
+        exp_samples:
+          - labels: 'sli:production_debug_availability:error_ratio_rate30m'
+            value: 0
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ProductionDebugToolCallsFailing
+        exp_alerts: []
+
+  # One failure among four calls: too few calls to judge, no page.
+  - interval: 30s
+    input_series:
+      - series: 'production_debug_tool_calls_total{job="production-debug-mcp",instance="mcp",tool="k8s_list_pods",outcome="ok"}'
+        values: '0x30 1 2 3 3x27'
+      - series: 'production_debug_tool_calls_total{job="production-debug-mcp",instance="mcp",tool="k8s_list_pods",outcome="error"}'
+        values: '0x58 1 1'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ProductionDebugToolCallsFailing
+        exp_alerts: []
+
+  # No calls at all, as between incidents: the ratios are empty, not NaN.
+  - interval: 30s
+    input_series:
+      - series: 'production_debug_tool_calls_total{job="production-debug-mcp",instance="mcp",tool="k8s_list_pods",outcome="ok"}'
+        values: '0x60'
+    promql_expr_test:
+      - expr: sli:production_debug_availability:error_ratio_rate30m
+        eval_time: 30m
+        exp_samples: []
+
+  # Slow budget erosion over 6 hours: a ticket, after 15 minutes.
+  - interval: 1m
+    input_series:
+      - series: 'production_debug_tool_calls_total{job="production-debug-mcp",instance="mcp",tool="k8s_list_pods",outcome="ok"}'
+        values: '0+1x400'
+      - series: 'production_debug_tool_calls_total{job="production-debug-mcp",instance="mcp",tool="k8s_list_pods",outcome="timeout"}'
+        values: '0+0.1x400'
+    alert_rule_test:
+      - eval_time: 6h20m
+        alertname: ProductionDebugToolCallsErodingBudget
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+            exp_annotations:
+              summary: 'production-debug: tool calls are failing at 6x the rate the 30-day SLO allows.'
+              runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#tool-calls-failing
+
+  # Half the calls that did their work took 2.5-5 s: a ticket.
+  - interval: 30s
+    input_series:
+      - series: 'production_debug_tool_call_duration_seconds_bucket{job="production-debug-mcp",instance="mcp",tool="k8s_get_events",le="2.5"}'
+        values: '0+1x60'
+      - series: 'production_debug_tool_call_duration_seconds_count{job="production-debug-mcp",instance="mcp",tool="k8s_get_events"}'
+        values: '0+2x60'
+    promql_expr_test:
+      - expr: sli:production_debug_latency:error_ratio_rate30m
+        eval_time: 30m
+        exp_samples:
+          - labels: 'sli:production_debug_latency:error_ratio_rate30m'
+            value: 0.5
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ProductionDebugToolCallsSlow
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+            exp_annotations:
+              summary: 'production-debug: 50% of tool calls in the last 30 minutes took longer than 2.5 s (SLO 99%).'
+              runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#tool-calls-slow
+
+  # 2 bad calls in 150 over 30 days spends more than the 1% budget.
+  - interval: 1h
+    input_series:
+      - series: 'production_debug_tool_calls_total{job="production-debug-mcp",instance="mcp",tool="k8s_list_pods",outcome="ok"}'
+        values: '0+0.25x600'
+      - series: 'production_debug_tool_calls_total{job="production-debug-mcp",instance="mcp",tool="k8s_list_pods",outcome="error"}'
+        values: '0x100 1x100 2x400'
+    alert_rule_test:
+      - eval_time: 600h
+        alertname: ProductionDebugErrorBudgetExhausted
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+            exp_annotations:
+              summary: production-debug has spent its 30-day error budget; reliability work comes before new features.
+              runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#error-budget-policy
+
+  # The session ends at t=1h. 20 minutes before: quiet. 10 minutes before: page.
+  - interval: 30s
+    input_series:
+      - series: 'production_debug_session_expires_timestamp_seconds{job="production-debug-mcp",instance="mcp"}'
+        values: '3600x120'
+      - series: 'production_debug_session_info{job="production-debug-mcp",instance="mcp",incident="SIM-1"}'
+        values: '1x120'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: ProductionDebugSessionNearDeadline
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: ProductionDebugSessionNearDeadline
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: production-debug-mcp
+              instance: mcp
+              incident: SIM-1
+            exp_annotations:
+              summary: 'Incident session SIM-1 ends in 10m 0s: close it now, or its record is lost.'
+              runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#session-near-deadline
+
+  - interval: 30s
+    input_series:
+      - series: 'production_debug_tool_calls_total{job="production-debug-mcp",instance="mcp",tool="k8s_list_pods",outcome="rate_limited"}'
+        values: '0x10 0+1x10 10x20'
+      - series: 'up{job="production-debug-mcp",instance="mcp"}'
+        values: '1x10 0x20'
+      - series: 'production_debug_log_parse_errors_total{job="production-debug-mcp",instance="mcp"}'
+        values: '0x10 2x10'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ProductionDebugAIRateLimited
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              instance: mcp
+            exp_annotations:
+              summary: 'production-debug refused 10 tool calls in 10 minutes for the rate limit: the AI may be looping.'
+              runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#ai-rate-limited
+      - eval_time: 11m
+        alertname: ProductionDebugMetricsDown
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: production-debug-mcp
+              instance: mcp
+            exp_annotations:
+              summary: 'production-debug metrics cannot be scraped from mcp; the SLIs are blind for this session.'
+              runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#metrics-down
+      - eval_time: 10m
+        alertname: ProductionDebugLogDamaged
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: production-debug-mcp
+              instance: mcp
+            exp_annotations:
+              summary: 'The MCP debug log on mcp has lines that are not JSON records.'
+              runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#log-damaged

@@ -107,6 +107,16 @@ jobs:
       - name: Run test suite with reproducible JUnit & coverage reports
         run: |
           python3 -m pytest -v --junitxml=test-results.xml
+      # SLO recording rules and alerts (docs/SLO.md), including the cases
+      # that must not fire. Same Prometheus image as kubernetes-in-finance.
+      - name: Prometheus rules check and unit tests
+        env:
+          PROMETHEUS_IMAGE: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+        run: |
+          docker run --rm -v "$PWD/monitoring/prometheus:/rules:ro" -w /rules \
+            --entrypoint promtool "$PROMETHEUS_IMAGE" check rules production-debug.rules.yml
+          docker run --rm -v "$PWD/monitoring/prometheus:/rules:ro" -w /rules \
+            --entrypoint promtool "$PROMETHEUS_IMAGE" test rules production-debug.rules.test.yml
       - name: Upload reproducible test report
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         if: always()

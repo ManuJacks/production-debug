@@ -379,3 +379,66 @@ class TestJenkinsUrl:
         monkeypatch.setenv("JENKINS_URL", "ftp://not-http")
         res = server.jenkins_get_job_info_impl()
         assert "must start with http://" in res["error"]
+
+
+class TestOutcome:
+    @pytest.mark.parametrize(
+        ("result", "outcome"),
+        [
+            ({"status": "success"}, "ok"),
+            (
+                {"status": "failed", "error": "TLS certificate verification failed"},
+                "target_failed",
+            ),
+            ({"status": "error", "error": NO_INCIDENT_MESSAGE}, "refused"),
+            (
+                {"status": "error", "error": "Rate limit: more than 60 tool calls"},
+                "rate_limited",
+            ),
+            ({"status": "error", "error": "kubectl timed out after 20s"}, "timeout"),
+            (
+                {
+                    "status": "error",
+                    "error": "Invalid namespace: must be a valid Kubernetes name.",
+                },
+                "invalid_input",
+            ),
+            (
+                {"status": "error", "error": "tail_lines must be an integer"},
+                "invalid_input",
+            ),
+            (
+                {
+                    "status": "error",
+                    "error": "No Jenkins controller: pass jenkins_url or set JENKINS_URL",
+                },
+                "invalid_input",
+            ),
+            ({"status": "error", "error": "CA file not found: /nope"}, "invalid_input"),
+            (
+                {"status": "error", "error": "kubectl executable not found in PATH"},
+                "error",
+            ),
+            ({"status": "exception", "error": "KeyError"}, "exception"),
+            ("not a dict", "ok"),
+        ],
+    )
+    def test_classify(self, result, outcome):
+        assert server.classify_outcome(result) == outcome
+
+    def test_every_call_logs_its_outcome(self, monkeypatch, fresh_log):
+        k8s_list_pods("default")  # no incident
+        monkeypatch.setenv(INCIDENT_ID_ENV, "SIM-1")
+        k8s_list_pods("Not A Name")
+        outcomes = [
+            line["outcome"]
+            for line in _log_lines(fresh_log)
+            if line.get("event") == "tool_call"
+        ]
+        assert outcomes == ["refused", "invalid_input"]
+
+    def test_outcomes_match_the_exporter(self):
+        from production_debug import metrics
+
+        names = {v for k, v in vars(server).items() if k.startswith("OUTCOME_")}
+        assert names == set(metrics.OUTCOMES)
