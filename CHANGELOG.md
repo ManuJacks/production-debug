@@ -4,6 +4,12 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-05
+
+- The general-purpose debug pod (`debug-system/production-debug`) is no longer part of the standing install: it is gone from `gitops/base`, the `k8s/` kustomization and the Helm chart. It expires after 1 hour by design (ADR-SEC-001, residual risk 6), and nothing recreates a bare pod, so a Helm or Flux install that owned it either timed out waiting for it or reported Ready over a dead pod. On kubernetes-in-finance's lab both happened on 2026-12-05. Apply `k8s/debug-pod.yaml` when you want the pod, and delete it when done. Upgrading the chart deletes the old standing pod.
+- The debug pod's `restartPolicy` is now `OnFailure`, so a container killed by a container-runtime restart (exit 137) comes back within the pod's hour instead of leaving a dead pod. Tested on the lab by stopping the container with `crictl stop`: it restarted and was Ready again within 3 s. The 1-hour expiry is unchanged.
+- A test fails if the lab or production install renders a bare Pod.
+
 - Docs: ADR 011 amended. kubernetes-in-finance's Flux now installs the chart on its lab, pinned by digest with the signature verified, and the ADR's claim that Flux applied `gitops/` there before is corrected (it was applied by hand). README: how to install with Flux; the roadmap item is removed.
 
 ## [0.5.1] - 2026-12-05

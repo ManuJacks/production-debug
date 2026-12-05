@@ -34,7 +34,6 @@ BASE_FILES = (
     "rbac.yaml",
     "admission-policy.yaml",
     "grant-reaper.yaml",
-    "debug-pod.yaml",
     "worker-inspector.yaml",
     "incident-session.yaml",
     "network-policy.yaml",

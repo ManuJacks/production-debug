@@ -92,9 +92,11 @@ helm install production-debug oci://ghcr.io/manujacks/charts/production-debug \
   --version <version> --namespace kube-system --set image.digest=sha256:<digest>
 # or: kubectl apply -k gitops/clusters/<env>
 scripts/grant-incident-access.sh --env <env> grant <incident-namespace> [--logs]
+kubectl apply -f k8s/debug-pod.yaml   # on demand; expires after 1 h
 kubectl exec -it -n debug-system pod/production-debug -- env INCIDENT_NAMESPACE=<incident-namespace> /bin/bash
 # when the incident closes:
 scripts/grant-incident-access.sh revoke <incident-namespace>
+kubectl delete -f k8s/debug-pod.yaml
 ```
 
 The ServiceAccount has no workload access until it is granted, and only

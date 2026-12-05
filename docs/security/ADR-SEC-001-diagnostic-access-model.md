@@ -375,10 +375,12 @@ from 0.5.0 also against the installed Helm chart):
    and environment variables set inline in workload specs are readable once
    Layer 2 is granted. Secrets referenced by name are not readable.
 6. **Resolved: the general-purpose debug pod expires on its own.** Like the
-   demo pod, `k8s/debug-pod.yaml` and `gitops/base/debug-pod.yaml` set
-   `activeDeadlineSeconds: 3600`, so a forgotten pod and its mounted
-   ServiceAccount token stop after 1 hour; a test enforces it. Longer
-   incidents recreate the pod. Remaining limit: the RBAC grant itself still
+   demo pod, `k8s/debug-pod.yaml` sets `activeDeadlineSeconds: 3600`, so a
+   forgotten pod and its mounted ServiceAccount token stop after 1 hour; a
+   test enforces it. Longer incidents recreate the pod. Since 0.5.2 it is
+   applied on demand, not part of the standing install, so no installer
+   tries to keep it alive, and `restartPolicy: OnFailure` brings its
+   container back within the hour after a container-runtime restart. Remaining limit: the RBAC grant itself still
    lasts until `revoke` (item 2). The standing privileged variant was
    removed in ADR 010; node-level work goes through `node-shell`.
 7. **Breaking CLI change.** `grant` requires `--env` since this change. The

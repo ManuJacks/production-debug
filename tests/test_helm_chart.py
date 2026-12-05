@@ -100,6 +100,22 @@ def test_chart_renders_exactly_what_kustomize_renders(cluster, args):
 
 
 @needs_tools
+@pytest.mark.parametrize("cluster", ["lab", "production"])
+def test_standing_install_has_no_bare_pod(cluster):
+    # A bare pod with activeDeadlineSeconds dies after its hour and nothing
+    # recreates it: Helm then times out waiting for it, and Flux reports the
+    # release Ready over a dead pod (KIF CHG-2026-12-05-flux-production-debug).
+    # The debug pod is applied on demand from k8s/debug-pod.yaml instead.
+    for kind, namespace, name in kustomize(cluster):
+        assert kind != "Pod", f"{cluster}: {namespace}/{name} is a bare pod"
+    k8s = subprocess.run(
+        ["kubectl", "kustomize", str(ROOT / "k8s")],
+        capture_output=True, text=True, check=True,
+    ).stdout  # fmt: skip
+    assert "kind: Pod\n" not in k8s
+
+
+@needs_tools
 def test_session_namespaces_survive_uninstall():
     keep = [
         doc["metadata"]["name"]
