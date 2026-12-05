@@ -251,13 +251,20 @@ def test_operator_binding_is_cluster_admin_for_the_incident_only(started):
     assert annotations["production-debug/expires-at"].endswith("Z")
 
 
-def _container(pod: dict) -> dict:
-    (container,) = pod["spec"]["containers"]
+_MAIN = {"prod-debug-mcp": "mcp", "prod-debug-operator": "console"}
+
+
+def _container(pod: dict, name: str | None = None) -> dict:
+    name = name or _MAIN[pod["metadata"]["name"]]
+    (container,) = [c for c in pod["spec"]["containers"] if c["name"] == name]
     return container
 
 
-def _env(pod: dict) -> dict[str, str]:
-    return {e["name"]: e["value"] for e in _container(pod)["env"]}
+def _env(pod: dict, container: str | None = None) -> dict[str, str]:
+    return {
+        e["name"]: e.get("value", e.get("valueFrom"))
+        for e in _container(pod, container)["env"]
+    }
 
 
 @pytest.mark.parametrize("name", ["Pod/prod-debug-mcp", "Pod/prod-debug-operator"])
@@ -271,10 +278,11 @@ def test_both_pods_are_restricted_and_end_with_the_session(started, name):
     for key in ("hostPID", "hostIPC", "hostNetwork", "nodeName"):
         assert key not in spec
     assert all("hostPath" not in v for v in spec["volumes"])
-    sc = _container(pod)["securityContext"]
-    assert sc["allowPrivilegeEscalation"] is False
-    assert sc["readOnlyRootFilesystem"] is True
-    assert sc["capabilities"]["drop"] == ["ALL"]
+    for container in spec["containers"]:
+        sc = container["securityContext"]
+        assert sc["allowPrivilegeEscalation"] is False
+        assert sc["readOnlyRootFilesystem"] is True
+        assert sc["capabilities"]["drop"] == ["ALL"]
     assert pod["metadata"]["labels"]["production-debug/incident"] == "SIM-20261204-01"
     assert _env(pod)["PRODUCTION_DEBUG_INCIDENT_ID"] == "SIM-20261204-01"
 
@@ -293,6 +301,35 @@ def test_mcp_pod_runs_as_the_read_only_identity_and_serves_its_log(started):
     volumes = {v["name"]: v for v in pod["spec"]["volumes"]}
     assert volumes["jenkins-creds"]["secret"]["optional"] is True
     assert volumes["jenkins-creds"]["secret"]["defaultMode"] == 0o440
+
+
+def test_mcp_pod_serves_metrics_from_its_log_without_a_token(started):
+    pod = _by_kind(started.created())["Pod/prod-debug-mcp"]
+    assert [c["name"] for c in pod["spec"]["containers"]] == ["mcp", "metrics"]
+    # kubectl exec and logs without -c land on the server, not the exporter.
+    annotations = pod["metadata"]["annotations"]
+    assert annotations["kubectl.kubernetes.io/default-container"] == "mcp"
+    metrics = _container(pod, "metrics")
+    assert metrics["command"] == [
+        "/opt/mcp-venv/bin/python",
+        "-m",
+        "production_debug.metrics",
+    ]
+    assert metrics["ports"] == [
+        {"name": "metrics", "containerPort": 9464, "protocol": "TCP"}
+    ]
+    env = _env(pod, "metrics")
+    assert env["PRODUCTION_DEBUG_MCP_LOG"] == "/tmp/incident-bundle/mcp/debug.log"
+    assert env["INCIDENT_SESSION_EXPIRES"] == {
+        "fieldRef": {"fieldPath": "metadata.annotations['production-debug/expires-at']"}
+    }
+    mounts = {m["mountPath"]: m for m in metrics["volumeMounts"]}
+    assert mounts["/tmp"]["readOnly"] is True
+    # An empty directory over the token path: the exporter gets no token.
+    token = mounts["/var/run/secrets/kubernetes.io/serviceaccount"]
+    volumes = {v["name"]: v for v in pod["spec"]["volumes"]}
+    assert "emptyDir" in volumes[token["name"]]
+    assert not any(m["mountPath"].startswith("/etc/jenkins") for m in mounts.values())
 
 
 def test_operator_pod_records_history_and_follows_the_mcp_log(started):

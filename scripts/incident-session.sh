@@ -75,6 +75,7 @@ NODE_SHELL_IMAGE="busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2
 INCIDENT_RE='^[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$'
 # Paths inside the pods.
 MCP_DIR="/tmp/incident-bundle/mcp"
+METRICS_PORT=9464
 OP_DIR="/tmp/incident-bundle/operator"
 OUT_DIR="/tmp/incident-bundle/out"
 
@@ -292,6 +293,7 @@ metadata:
   labels:
 $(labels mcp)
   annotations:
+    kubectl.kubernetes.io/default-container: mcp
     ${EXPIRES_ANNOTATION}: "${expires_at}"
     ${REQUESTER_ANNOTATION}: "${requester}"
 spec:
@@ -352,10 +354,63 @@ spec:
         - name: trusted-ca
           mountPath: /etc/production-debug/trusted-ca
           readOnly: true
+    # Prometheus metrics derived from the debug log (docs/SLO.md). It reads
+    # the log through a read-only mount and answers GET /metrics, and changes
+    # nothing. The pod mounts prod-debug-sa's token into every container;
+    # an empty directory over the token path keeps it out of this one.
+    - name: metrics
+      image: ${IMAGE}
+      imagePullPolicy: IfNotPresent
+      command: ["/opt/mcp-venv/bin/python", "-m", "production_debug.metrics"]
+      workingDir: /app
+      env:
+        - name: PRODUCTION_DEBUG_MCP_LOG
+          value: ${MCP_DIR}/debug.log
+        - name: PRODUCTION_DEBUG_METRICS_PORT
+          value: "${METRICS_PORT}"
+        - name: PRODUCTION_DEBUG_INCIDENT_ID
+          value: "${incident}"
+        - name: INCIDENT_SESSION_EXPIRES
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.annotations['${EXPIRES_ANNOTATION}']
+        - name: PYTHONDONTWRITEBYTECODE
+          value: "1"
+      ports:
+        - name: metrics
+          containerPort: ${METRICS_PORT}
+          protocol: TCP
+      readinessProbe:
+        httpGet:
+          path: /healthz
+          port: metrics
+        periodSeconds: 10
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          cpu: 100m
+          memory: 64Mi
+      volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+          readOnly: true
+        - name: no-token
+          mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+          readOnly: true
   volumes:
     - name: tmp
       emptyDir:
         sizeLimit: 256Mi
+    - name: no-token
+      emptyDir:
+        sizeLimit: 1Mi
     - name: jenkins-creds
       secret:
         secretName: ${JENKINS_SECRET}

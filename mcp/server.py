@@ -933,6 +933,54 @@ def audit(event: str, **fields: Any) -> dict[str, Any]:
     return record
 
 
+# Outcomes, for the debug log and the metrics derived from it (docs/SLO.md).
+# The SLO counts only what the server got wrong: a target that is failing is
+# a correct answer, and a refused or invalid call is the caller's problem.
+OUTCOME_OK = "ok"  # the tool ran and its target answered as expected
+OUTCOME_TARGET_FAILED = "target_failed"  # the tool ran; the target is failing
+OUTCOME_INVALID_INPUT = "invalid_input"  # arguments refused before any work
+OUTCOME_REFUSED = "refused"  # no incident set
+OUTCOME_RATE_LIMITED = "rate_limited"
+OUTCOME_TIMEOUT = "timeout"  # no answer in time
+OUTCOME_ERROR = "error"  # the server could not do its job
+OUTCOME_EXCEPTION = "exception"  # an unexpected exception in the handler
+
+# Caller errors among status "error" results: what the arguments asked for
+# was refused before any work was done.
+_INVALID_INPUT_PREFIXES = (
+    "Invalid ",
+    "No Jenkins controller",
+    "this server works for",
+    "CA file not found",
+)
+_INVALID_INPUT_MARKERS = (" must be ", " must start with ")
+
+
+def classify_outcome(result: Any) -> str:
+    """One outcome per call, from the result the tool returned."""
+    if not isinstance(result, dict):
+        return OUTCOME_OK
+    status = result.get("status")
+    error = str(result.get("error") or "")
+    if status == "success":
+        return OUTCOME_OK
+    if status == "failed":
+        return OUTCOME_TARGET_FAILED
+    if error == NO_INCIDENT_MESSAGE:
+        return OUTCOME_REFUSED
+    if error.startswith("Rate limit:"):
+        return OUTCOME_RATE_LIMITED
+    if "timed out" in error:
+        return OUTCOME_TIMEOUT
+    if error.startswith(_INVALID_INPUT_PREFIXES) or any(
+        m in error for m in _INVALID_INPUT_MARKERS
+    ):
+        return OUTCOME_INVALID_INPUT
+    if status == "exception":
+        return OUTCOME_EXCEPTION
+    return OUTCOME_ERROR
+
+
 def incident_tool(name: str):
     """Refuse the call without an incident; log every call with its outcome.
 
@@ -975,6 +1023,7 @@ def incident_tool(name: str):
                         tool=name,
                         args=arguments,
                         result={"status": "exception", "error": type(exc).__name__},
+                        outcome=OUTCOME_EXCEPTION,
                         duration_ms=round((time.monotonic() - started) * 1000),
                     )
                     raise
@@ -990,6 +1039,7 @@ def incident_tool(name: str):
                 tool=name,
                 args=arguments,
                 result=summary,
+                outcome=classify_outcome(result),
                 duration_ms=round((time.monotonic() - started) * 1000),
             )
             return result

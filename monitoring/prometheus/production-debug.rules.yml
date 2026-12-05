@@ -1,0 +1,184 @@
+---
+# production-debug: SLIs, SLOs and alerts for the incident-session MCP server.
+# Definitions and reasoning: docs/SLO.md. Tests: production-debug.rules.test.yml.
+#
+# Metrics come from the MCP pod's `metrics` container (production_debug/
+# metrics.py), scraped as job="production-debug-mcp" only while a session
+# exists. Traffic is therefore bursty: none between incidents, tens to a few
+# hundred calls during one. Every ratio below needs a minimum number of
+# calls before it can alert, so one failure among three calls does not page.
+#
+# SLO 1, availability: 99% of valid tool calls do their work, over 30 days.
+#   valid = ok | target_failed | timeout | error | exception
+#   bad   =                      timeout | error | exception
+#   A failing target (target_failed) is a correct answer. Invalid input,
+#   refusals without an incident, and rate-limited calls are the caller's,
+#   and count neither way.
+# SLO 2, latency: 99% of calls that did their work finish within 2.5 s,
+#   over 30 days.
+#
+# Burn-rate thresholds follow the Google SRE Workbook ("Alerting on SLOs")
+# for a 1% budget: 14.4x over 30 min (with 5 min to confirm it is still
+# happening) and 6x over 6 h (with 30 min). The windows are shorter than
+# the Workbook's 1 h because a session lasts at most 4 hours.
+groups:
+  - name: production-debug-sli
+    interval: 30s
+    rules:
+      - record: sli:production_debug_calls:valid_increase5m
+        expr: sum(increase(production_debug_tool_calls_total{outcome=~"ok|target_failed|timeout|error|exception"}[5m]))
+      - record: sli:production_debug_calls:valid_increase30m
+        expr: sum(increase(production_debug_tool_calls_total{outcome=~"ok|target_failed|timeout|error|exception"}[30m]))
+      - record: sli:production_debug_calls:valid_increase6h
+        expr: sum(increase(production_debug_tool_calls_total{outcome=~"ok|target_failed|timeout|error|exception"}[6h]))
+      - record: sli:production_debug_calls:valid_increase30d
+        expr: sum(increase(production_debug_tool_calls_total{outcome=~"ok|target_failed|timeout|error|exception"}[30d]))
+
+      - record: sli:production_debug_calls:bad_increase5m
+        expr: sum(increase(production_debug_tool_calls_total{outcome=~"timeout|error|exception"}[5m]))
+      - record: sli:production_debug_calls:bad_increase30m
+        expr: sum(increase(production_debug_tool_calls_total{outcome=~"timeout|error|exception"}[30m]))
+      - record: sli:production_debug_calls:bad_increase6h
+        expr: sum(increase(production_debug_tool_calls_total{outcome=~"timeout|error|exception"}[6h]))
+      - record: sli:production_debug_calls:bad_increase30d
+        expr: sum(increase(production_debug_tool_calls_total{outcome=~"timeout|error|exception"}[30d]))
+
+      # "> 0" leaves the ratio empty, not NaN, when there were no calls.
+      - record: sli:production_debug_availability:error_ratio_rate5m
+        expr: sli:production_debug_calls:bad_increase5m / (sli:production_debug_calls:valid_increase5m > 0)
+      - record: sli:production_debug_availability:error_ratio_rate30m
+        expr: sli:production_debug_calls:bad_increase30m / (sli:production_debug_calls:valid_increase30m > 0)
+      - record: sli:production_debug_availability:error_ratio_rate6h
+        expr: sli:production_debug_calls:bad_increase6h / (sli:production_debug_calls:valid_increase6h > 0)
+      - record: sli:production_debug_availability:error_ratio_rate30d
+        expr: sli:production_debug_calls:bad_increase30d / (sli:production_debug_calls:valid_increase30d > 0)
+      - record: slo:production_debug_availability:error_budget_remaining_ratio
+        expr: 1 - sli:production_debug_availability:error_ratio_rate30d / 0.01
+
+      - record: sli:production_debug_calls:served_increase5m
+        expr: sum(increase(production_debug_tool_call_duration_seconds_count[5m]))
+      - record: sli:production_debug_calls:served_increase30m
+        expr: sum(increase(production_debug_tool_call_duration_seconds_count[30m]))
+      - record: sli:production_debug_calls:served_increase6h
+        expr: sum(increase(production_debug_tool_call_duration_seconds_count[6h]))
+      - record: sli:production_debug_calls:served_increase30d
+        expr: sum(increase(production_debug_tool_call_duration_seconds_count[30d]))
+      - record: sli:production_debug_latency:error_ratio_rate5m
+        expr: 1 - sum(increase(production_debug_tool_call_duration_seconds_bucket{le="2.5"}[5m])) / (sli:production_debug_calls:served_increase5m > 0)
+      - record: sli:production_debug_latency:error_ratio_rate30m
+        expr: 1 - sum(increase(production_debug_tool_call_duration_seconds_bucket{le="2.5"}[30m])) / (sli:production_debug_calls:served_increase30m > 0)
+      - record: sli:production_debug_latency:error_ratio_rate6h
+        expr: 1 - sum(increase(production_debug_tool_call_duration_seconds_bucket{le="2.5"}[6h])) / (sli:production_debug_calls:served_increase6h > 0)
+      - record: sli:production_debug_latency:error_ratio_rate30d
+        expr: 1 - sum(increase(production_debug_tool_call_duration_seconds_bucket{le="2.5"}[30d])) / (sli:production_debug_calls:served_increase30d > 0)
+      - record: slo:production_debug_latency:error_budget_remaining_ratio
+        expr: 1 - sli:production_debug_latency:error_ratio_rate30d / 0.01
+
+  - name: production-debug-slo-burn
+    rules:
+      # During an incident: the AI's tools are failing. The operator should
+      # know now, and diagnose by hand rather than wait for the AI.
+      - alert: ProductionDebugToolCallsFailing
+        expr: |
+          sli:production_debug_availability:error_ratio_rate30m > 0.144
+          and
+          sli:production_debug_availability:error_ratio_rate5m > 0.144
+          and
+          sli:production_debug_calls:valid_increase30m >= 10
+        labels:
+          severity: page
+        annotations:
+          summary: 'production-debug: {{ $value | humanizePercentage }} of tool calls in the last 30 minutes failed (SLO 99%).'
+          runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#tool-calls-failing
+
+      - alert: ProductionDebugToolCallsErodingBudget
+        expr: |
+          sli:production_debug_availability:error_ratio_rate6h > 0.06
+          and
+          sli:production_debug_availability:error_ratio_rate30m > 0.06
+          and
+          sli:production_debug_calls:valid_increase6h >= 20
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'production-debug: tool calls are failing at 6x the rate the 30-day SLO allows.'
+          runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#tool-calls-failing
+
+      - alert: ProductionDebugToolCallsSlow
+        expr: |
+          sli:production_debug_latency:error_ratio_rate30m > 0.144
+          and
+          sli:production_debug_latency:error_ratio_rate5m > 0.144
+          and
+          sli:production_debug_calls:served_increase30m >= 10
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'production-debug: {{ $value | humanizePercentage }} of tool calls in the last 30 minutes took longer than 2.5 s (SLO 99%).'
+          runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#tool-calls-slow
+
+      # The error budget policy's trigger (docs/SLO.md): reliability work
+      # before new features. Needs 100 calls, so a few sessions are not
+      # judged on a handful of calls.
+      - alert: ProductionDebugErrorBudgetExhausted
+        expr: |
+          (
+            slo:production_debug_availability:error_budget_remaining_ratio < 0
+            and on () sli:production_debug_calls:valid_increase30d >= 100
+          )
+          or
+          (
+            slo:production_debug_latency:error_budget_remaining_ratio < 0
+            and on () sli:production_debug_calls:served_increase30d >= 100
+          )
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: production-debug has spent its 30-day error budget; reliability work comes before new features.
+          runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#error-budget-policy
+
+  - name: production-debug-session
+    rules:
+      # At the deadline the pods are deleted, and with them the operator's
+      # record and the AI's log, unless `close` has collected them.
+      - alert: ProductionDebugSessionNearDeadline
+        expr: |
+          (production_debug_session_expires_timestamp_seconds - time() < 900)
+          * on (instance) group_left (incident) production_debug_session_info
+        labels:
+          severity: page
+        annotations:
+          summary: 'Incident session {{ $labels.incident }} ends in {{ $value | humanizeDuration }}: run `incident-session.sh close` before then, or its record is lost.'
+          runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#session-near-deadline
+
+      # The AI is calling tools faster than anyone can read the results.
+      - alert: ProductionDebugAIRateLimited
+        expr: sum by (instance) (increase(production_debug_tool_calls_total{outcome="rate_limited"}[10m])) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'production-debug refused {{ $value | humanize }} tool calls in 10 minutes for the rate limit: the AI may be looping.'
+          runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#ai-rate-limited
+
+      # The pod is discovered only while it exists, so a failing scrape is a
+      # session whose metrics are missing, not an idle period.
+      - alert: ProductionDebugMetricsDown
+        expr: up{job="production-debug-mcp"} == 0
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'production-debug metrics cannot be scraped from {{ $labels.instance }}; the SLIs are blind for this session.'
+          runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#metrics-down
+
+      # The debug log is evidence. Lines that are not JSON mean something
+      # other than the server wrote to it, or it was damaged.
+      - alert: ProductionDebugLogDamaged
+        expr: increase(production_debug_log_parse_errors_total[30m]) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'The MCP debug log on {{ $labels.instance }} has lines that are not JSON records.'
+          runbook: https://github.com/ManuJacks/production-debug/blob/main/docs/SLO.md#log-damaged

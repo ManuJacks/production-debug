@@ -4,6 +4,12 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+- SLOs and metrics for the incident-session MCP server (`docs/SLO.md`):
+  - **Outcomes:** every tool call's debug-log line now carries an `outcome`: `ok`, `target_failed`, `invalid_input`, `refused`, `rate_limited`, `timeout`, `error` or `exception`. Only `timeout`, `error` and `exception` count against the SLO: a failing target is a correct answer, and invalid or refused calls are the caller's.
+  - **Metrics:** a `metrics` container in the MCP pod (`python -m production_debug.metrics`, standard library only) follows that log and serves Prometheus metrics on port 9464. It mounts the log read-only, and an empty directory over the token path keeps the pod's ServiceAccount token out of it. The MCP pod's default container is `mcp`.
+  - **SLOs:** 99% of valid tool calls succeed, and 99% of calls that did their work finish within 2.5 s, over 30 days. Both are set from the 2026-12-04 rehearsals, where every call finished within 200 ms.
+  - **Rules:** `monitoring/prometheus/production-debug.rules.yml` holds the recording rules, multi-window burn-rate alerts with a minimum call count, and alerts for a session nearing its deadline without `close`, rate-limited AI calls, metrics that cannot be scraped, and a damaged debug log. promtool unit tests, including cases that must not fire, run in CI.
+- Docs: postmortem of the 2026-12-04 rehearsals (`docs/field-reports/2026-12-04-incident-session-rehearsal-postmortem.md`): seven faults, timeline, root causes and action items.
 - Security: the MCP server limits tool calls to 60 a minute across all tools (`PRODUCTION_DEBUG_MAX_CALLS_PER_MINUTE`, 1 to 600). A model in a loop could otherwise call tools far faster than anyone reads the results, and every call reaches the API server, a registry or Jenkins. A call past the limit is refused, not queued, and is logged like any other.
 - Change: `jenkins_get_job_info` has no built-in controller. It used `http://jenkins.kif.io:8080`, an example host that scanners report as a real endpoint. Pass `jenkins_url` or set `JENKINS_URL`; with neither, the tool says so. **Upgrade:** callers that relied on the old default must pass the URL.
 - Docs: a project page at https://manujacks.github.io/production-debug/ (`docs/index.html`, served by GitHub Pages). It is the homepage in `server.json` and `pyproject.toml` and links back to the repository, the security and privacy policies, and the signature check.
