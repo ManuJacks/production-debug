@@ -11,4 +11,4 @@ resources:
 
 images:
   - name: ghcr.io/manujacks/production-debug
-    newTag: 0.5.2
+    newTag: 0.5.3

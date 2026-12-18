@@ -72,8 +72,8 @@ jobs:
           actionlint .github/workflows/*.yml
       - name: Check bash syntax and lint
         run: |
-          bash -n scripts/*.sh vm/*.sh dev-lab/*.sh demo/*.sh scenarios/run.sh
-          shellcheck scripts/*.sh vm/*.sh dev-lab/*.sh demo/*.sh scenarios/run.sh
+          bash -n scripts/*.sh vm/*.sh dev-lab/*.sh demo/*.sh scenarios/run.sh docker/*.sh
+          shellcheck scripts/*.sh vm/*.sh dev-lab/*.sh demo/*.sh scenarios/run.sh docker/*.sh
 
   lint-python:
     runs-on: ubuntu-latest
@@ -143,9 +143,39 @@ jobs:
       - name: Scan pinned inspector image
         run: |
           docker run --rm \
-            aquasec/trivy:0.58.1 \
-            image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed \
+            ghcr.io/aquasecurity/trivy:0.68.1@sha256:a93fd67162843c0f749002af9245fe9a2e5edc41445bd71d3949c803e95ef05b \
+            image --exit-code 1 --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
             busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+
+  # The image releases publish. Same scanner, version and flags as the
+  # kubernetes-in-finance admission scan (scripts/supply-chain/verify-images.sh),
+  # so an image that passes here is not refused there. v0.5.2 shipped with 22
+  # critical and 569 high fixed vulnerabilities because nothing scanned it.
+  diagnostic-image-scan:
+    name: Diagnostic image vulnerability gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
+      - name: Build diagnostic image
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25  # v5
+        with:
+          context: .
+          file: ./docker/Dockerfile
+          load: true
+          tags: production-debug:scan
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Scan for fixed HIGH and CRITICAL vulnerabilities
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            ghcr.io/aquasecurity/trivy:0.68.1@sha256:a93fd67162843c0f749002af9245fe9a2e5edc41445bd71d3949c803e95ef05b \
+            image --exit-code 1 --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            production-debug:scan
 
   e2e-incident-demo:
     name: End-to-end incident demo (kind)

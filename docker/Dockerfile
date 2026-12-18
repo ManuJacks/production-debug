@@ -1,9 +1,34 @@
 # =============================================================================
-# Stage 1 — builder
-# Compiles all Perl XS modules, builds Python venvs, and downloads all static
-# Go binaries.  Nothing from this stage's build toolchain reaches the final image.
+# Stage 1 — Go tools
+# Builds the bundled Go tools from their tagged sources with the current Go
+# toolchain and patched dependencies (docker/build-go-tools.sh explains why).
+# Runs on the build platform and cross-compiles, so arm64 needs no emulation.
+# Each version must match the commit pinned in the script.
 # =============================================================================
-FROM debian:bookworm-slim AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS gotools
+
+ARG TARGETARCH
+# kubectl follows the cluster's minor version.
+ARG KUBECTL_VER="v1.37.4"
+ARG HELM_VER="v3.22.2"
+ARG K9S_VER="v0.60.0"
+ARG STERN_VER="v1.35.0"
+ARG KUBECTX_VER="v0.11.0"
+ARG NEAT_VER="v2.0.4"
+ARG TREE_VER="v0.6.0"
+ARG GRPCURL_VER="v1.9.4"
+ARG CURLIE_VER="v1.8.2"
+
+COPY docker/build-go-tools.sh /usr/local/bin/build-go-tools.sh
+RUN build-go-tools.sh
+
+# =============================================================================
+# Stage 2 — builder
+# Compiles all Perl XS modules, builds Python venvs, and downloads the static
+# binaries whose upstream releases are current (crictl, etcdctl, etcdutl).
+# Nothing from this stage's build toolchain reaches the final image.
+# =============================================================================
+FROM debian:trixie-slim AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -25,104 +50,39 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # ---------------------------------------------------------------------------
-# Binary versions (pinned — override at build time with --build-arg if needed)
+# Release binary versions (pinned — override at build time with --build-arg).
+# crictl 1.38 is used because 1.37.0 is the only 1.37 release and carries
+# fixed Go vulnerabilities; it speaks the same CRI v1 API.
 # ---------------------------------------------------------------------------
-ARG KUBECTL_VER="v1.37.1"
-ARG HELM_VER="v3.17.3"
-ARG K9S_VER="v0.32.7"
-ARG STERN_VER="1.31.0"
-ARG KUBECTX_VER="v0.9.5"
-ARG NEAT_VER="v2.0.4"
-ARG TREE_VER="v0.4.3"
-ARG CRICTL_VER="v1.37.0"
-ARG ETCD_VER="v3.7.3"
-ARG GRPCURL_VER="v1.9.1"
-ARG CURLIE_VER="v1.7.2"
+ARG CRICTL_VER="v1.38.0"
+ARG ETCD_VER="v3.7.5"
 
-# Download all static Go/release binaries into /opt/bins
-# Verified where upstream provides checksums; extracted directly to avoid
-# leaving tarballs in the builder layer.
+# Download the release binaries into /opt/bins, sha256-verified, extracted
+# directly to avoid leaving tarballs in the layer.
 RUN set -eux; \
     ARCH=$(dpkg --print-architecture); \
     mkdir -p /opt/bins; \
     \
-    # 1. kubectl (sha256-verified)
-    curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VER}/bin/linux/${ARCH}/kubectl" \
-      -o /opt/bins/kubectl; \
-    curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VER}/bin/linux/${ARCH}/kubectl.sha256" \
-      -o /tmp/kubectl.sha256; \
-    echo "$(cat /tmp/kubectl.sha256)  /opt/bins/kubectl" | sha256sum --check; \
-    rm -f /tmp/kubectl.sha256; \
+    # 1. crictl
+    CRICTL_FILE="crictl-${CRICTL_VER}-linux-${ARCH}.tar.gz"; \
+    curl -fsSL "https://github.com/kubernetes-sigs/cri-tools/releases/download/${CRICTL_VER}/${CRICTL_FILE}" \
+      -o "/tmp/${CRICTL_FILE}"; \
+    curl -fsSL "https://github.com/kubernetes-sigs/cri-tools/releases/download/${CRICTL_VER}/${CRICTL_FILE}.sha256" \
+      -o /tmp/crictl.sha256; \
+    echo "$(awk '{print $1}' /tmp/crictl.sha256)  /tmp/${CRICTL_FILE}" | sha256sum --check; \
+    tar -xz -C /opt/bins -f "/tmp/${CRICTL_FILE}" crictl; \
+    rm -f "/tmp/${CRICTL_FILE}" /tmp/crictl.sha256; \
     \
-    # 2. Helm (sha256-verified)
-    HELM_FILE="helm-${HELM_VER}-linux-${ARCH}.tar.gz"; \
-    curl -fsSL "https://get.helm.sh/${HELM_FILE}" -o "/tmp/${HELM_FILE}"; \
-    curl -fsSL "https://get.helm.sh/${HELM_FILE}.sha256sum" -o /tmp/helm.sha256sum; \
-    echo "$(awk '{print $1}' /tmp/helm.sha256sum)  /tmp/${HELM_FILE}" | sha256sum --check; \
-    tar -xz --strip-components=1 -C /opt/bins -f "/tmp/${HELM_FILE}" "linux-${ARCH}/helm"; \
-    rm -f "/tmp/${HELM_FILE}" /tmp/helm.sha256sum; \
-    \
-    # 3. K9s
-    curl -fsSL "https://github.com/derailed/k9s/releases/download/${K9S_VER}/k9s_Linux_${ARCH}.tar.gz" \
-      | tar -xz -C /opt/bins k9s; \
-    \
-    # 4. Stern
-    curl -fsSL "https://github.com/stern/stern/releases/download/v${STERN_VER}/stern_${STERN_VER}_linux_${ARCH}.tar.gz" \
-      | tar -xz -C /opt/bins stern; \
-    \
-    # 5. kubectx & kubens (upstream tarballs use x86_64 not amd64)
-    case "$ARCH" in \
-      amd64) KUBECTX_ARCH="x86_64";; \
-      arm64) KUBECTX_ARCH="arm64";; \
-      *) KUBECTX_ARCH="$ARCH";; \
-    esac; \
-    curl -fsSL "https://github.com/ahmetb/kubectx/releases/download/${KUBECTX_VER}/kubectx_${KUBECTX_VER}_linux_${KUBECTX_ARCH}.tar.gz" \
-      | tar -xz -C /opt/bins kubectx; \
-    curl -fsSL "https://github.com/ahmetb/kubectx/releases/download/${KUBECTX_VER}/kubens_${KUBECTX_VER}_linux_${KUBECTX_ARCH}.tar.gz" \
-      | tar -xz -C /opt/bins kubens; \
-    \
-    # 6. kubectl-neat
-    curl -fsSL "https://github.com/itaysk/kubectl-neat/releases/download/${NEAT_VER}/kubectl-neat_linux_${ARCH}.tar.gz" \
-      | tar -xz -C /opt/bins kubectl-neat; \
-    \
-    # 7. kubectl-tree
-    curl -fsSL "https://github.com/ahmetb/kubectl-tree/releases/download/${TREE_VER}/kubectl-tree_${TREE_VER}_linux_${ARCH}.tar.gz" \
-      | tar -xz -C /opt/bins kubectl-tree; \
-    \
-    # 8. crictl
-    curl -fsSL "https://github.com/kubernetes-sigs/cri-tools/releases/download/${CRICTL_VER}/crictl-${CRICTL_VER}-linux-${ARCH}.tar.gz" \
-      | tar -xz -C /opt/bins crictl; \
-    \
-    # 9. etcdctl + etcdutl (server binary intentionally excluded)
-    case "$ARCH" in \
-      amd64) ETCD_ARCH="amd64";; \
-      arm64) ETCD_ARCH="arm64";; \
-      *) echo "Unsupported arch: $ARCH" && exit 1;; \
-    esac; \
-    curl -fsSL "https://github.com/etcd-io/etcd/releases/download/${ETCD_VER}/etcd-${ETCD_VER}-linux-${ETCD_ARCH}.tar.gz" \
-      -o /tmp/etcd.tar.gz; \
-    tar -xz --strip-components=1 -C /opt/bins -f /tmp/etcd.tar.gz \
-      "etcd-${ETCD_VER}-linux-${ETCD_ARCH}/etcdctl" \
-      "etcd-${ETCD_VER}-linux-${ETCD_ARCH}/etcdutl"; \
-    rm -f /tmp/etcd.tar.gz; \
-    \
-    # 10. grpcurl (upstream uses x86_64 for amd64)
-    case "$ARCH" in \
-      amd64) GRPCURL_ARCH="x86_64";; \
-      arm64) GRPCURL_ARCH="arm64";; \
-      *) GRPCURL_ARCH="$ARCH";; \
-    esac; \
-    curl -fsSL "https://github.com/fullstorydev/grpcurl/releases/download/${GRPCURL_VER}/grpcurl_${GRPCURL_VER#v}_linux_${GRPCURL_ARCH}.tar.gz" \
-      | tar -xz -C /opt/bins grpcurl; \
-    \
-    # 11. curlie
-    case "$ARCH" in \
-      amd64) CURLIE_ARCH="amd64";; \
-      arm64) CURLIE_ARCH="arm64";; \
-      *) echo "Unsupported arch: $ARCH" && exit 1;; \
-    esac; \
-    curl -fsSL "https://github.com/rs/curlie/releases/download/${CURLIE_VER}/curlie_${CURLIE_VER#v}_linux_${CURLIE_ARCH}.tar.gz" \
-      | tar -xz -C /opt/bins curlie; \
+    # 2. etcdctl + etcdutl (server binary intentionally excluded)
+    ETCD_FILE="etcd-${ETCD_VER}-linux-${ARCH}.tar.gz"; \
+    curl -fsSL "https://github.com/etcd-io/etcd/releases/download/${ETCD_VER}/${ETCD_FILE}" \
+      -o "/tmp/${ETCD_FILE}"; \
+    curl -fsSL "https://github.com/etcd-io/etcd/releases/download/${ETCD_VER}/SHA256SUMS" \
+      | grep " ${ETCD_FILE}\$" | sed "s| ${ETCD_FILE}\$| /tmp/${ETCD_FILE}|" | sha256sum --check; \
+    tar -xz --strip-components=1 -C /opt/bins -f "/tmp/${ETCD_FILE}" \
+      "etcd-${ETCD_VER}-linux-${ARCH}/etcdctl" \
+      "etcd-${ETCD_VER}-linux-${ARCH}/etcdutl"; \
+    rm -f "/tmp/${ETCD_FILE}"; \
     \
     chmod +x /opt/bins/*
 
@@ -154,26 +114,29 @@ RUN cpanm --notest --quiet -l /opt/perl-vendor \
 # ---------------------------------------------------------------------------
 # Build Python venvs from requirements files.
 # The complete, self-contained venvs are copied to the final image — no pip
-# or compiler needed there.
+# or compiler needed there, so pip is removed from them after the install
+# (trivy flags the setuptools version pip records for its vendored code).
 # ---------------------------------------------------------------------------
 COPY mcp/requirements.txt /tmp/mcp-requirements.txt
 COPY mcp/requirements-nettools.txt /tmp/requirements-nettools.txt
 
 RUN python3 -m venv /opt/mcp-venv && \
     /opt/mcp-venv/bin/pip install --no-cache-dir --upgrade pip && \
-    /opt/mcp-venv/bin/pip install --no-cache-dir -r /tmp/mcp-requirements.txt
+    /opt/mcp-venv/bin/pip install --no-cache-dir -r /tmp/mcp-requirements.txt && \
+    /opt/mcp-venv/bin/pip uninstall -y pip
 
 RUN python3 -m venv /opt/nettools-venv && \
     /opt/nettools-venv/bin/pip install --no-cache-dir --upgrade pip && \
-    /opt/nettools-venv/bin/pip install --no-cache-dir -r /tmp/requirements-nettools.txt
+    /opt/nettools-venv/bin/pip install --no-cache-dir -r /tmp/requirements-nettools.txt && \
+    /opt/nettools-venv/bin/pip uninstall -y pip
 
 
 # =============================================================================
-# Stage 2 — final image
+# Stage 3 — final image
 # Runtime-only packages.  No compiler, no -dev headers, no build tools.
 # gcc, make, libssl-dev, libpcap-dev, libreadline-dev are absent here.
 # =============================================================================
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 LABEL org.opencontainers.image.title="production-debug" \
       org.opencontainers.image.description="Ephemeral, safe-by-default Kubernetes and Linux triage container for production incident diagnostics." \
@@ -191,8 +154,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TERM=xterm-256color \
     INCIDENT_LOG_DIR=/tmp/incident-bundle
 
-# Runtime apt packages — no build toolchain
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Runtime apt packages — no build toolchain. The upgrade takes security fixes
+# released since the base image was built.
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     # Core utilities
     ca-certificates \
     curl \
@@ -248,18 +212,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     perl \
     perl-doc \
     # Shared runtime libs required by compiled CPAN XS modules:
-    #   Net::Pcap → libpcap0.8
-    #   IO::Socket::SSL / LWP::Protocol::https → libssl3 (already pulled by openssl)
-    #   Term::ReadLine::Gnu → libreadline8
-    libpcap0.8 \
-    libreadline8 \
+    #   Net::Pcap → libpcap0.8t64
+    #   IO::Socket::SSL / LWP::Protocol::https → libssl3t64 (already pulled by openssl)
+    #   Term::ReadLine::Gnu → libreadline8t64
+    libpcap0.8t64 \
+    libreadline8t64 \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Azure CLI (apt-based Microsoft repo — no compilation needed)
+# Install Azure CLI (apt-based Microsoft repo — no compilation needed).
+# Microsoft publishes no trixie repository yet. Its bookworm package bundles
+# its own Python and needs only base libraries trixie provides, so use that.
 RUN mkdir -p /etc/apt/keyrings && \
     curl -sLS https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor -o /etc/apt/keyrings/microsoft.gpg && \
     chmod go+r /etc/apt/keyrings/microsoft.gpg && \
-    AZ_DIST=$(lsb_release -cs) && \
+    AZ_DIST=bookworm && \
     ARCH=$(dpkg --print-architecture) && \
     echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/microsoft.gpg] https://packages.microsoft.com/repos/azure-cli/ ${AZ_DIST} main" > /etc/apt/sources.list.d/azure-cli.list && \
     apt-get update && apt-get install -y --no-install-recommends azure-cli && \
@@ -271,6 +237,7 @@ RUN mkdir -p /etc/apt/keyrings && \
 
 # Pre-verified static binaries → system PATH
 COPY --from=builder /opt/bins/ /usr/local/bin/
+COPY --from=gotools /opt/bins/ /usr/local/bin/
 
 # Pre-compiled Perl vendor library (pure-Perl + XS .so files)
 COPY --from=builder /opt/perl-vendor /opt/perl-vendor

@@ -7,7 +7,7 @@
 # repository root. The full diagnostic toolkit image is docker/Dockerfile
 # (published as ghcr.io/manujacks/production-debug; run it with the `mcp`
 # argument for the same server).
-FROM python:3.12-slim-bookworm
+FROM python:3.13-slim-trixie
 
 LABEL org.opencontainers.image.title="production-debug-mcp" \
       org.opencontainers.image.description="Read-only Kubernetes and Linux incident diagnostics MCP server (stdio)." \

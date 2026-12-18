@@ -4,6 +4,16 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-18
+
+- The diagnostic image has no fixed HIGH or CRITICAL vulnerabilities. 0.5.2 had 22 critical and 569 high (trivy 0.68.1, 2026-12-18): 20 in the Debian 12 base, 5 in a Python package, the rest in the bundled Go tools. kubernetes-in-finance admits 0.5.2 only under a dated exemption (SC-1, until 2027-01-15); 0.5.3 needs none.
+- The base is Debian 13 (`debian:trixie-slim`), upgraded at build time. Python is 3.13. The Azure CLI still comes from Microsoft's bookworm repository, which has no trixie release yet.
+- kubectl, helm, k9s, stern, kubectx, kubens, kubectl-neat, kubectl-tree, grpcurl and curlie are built from source with Go 1.27.5 and patched dependencies (`docker/build-go-tools.sh`); their latest upstream binaries still carried the findings (kubectl v1.37.4 and v1.38.0 included). kubectl is built from its published modules with upstream's main package. Versions: kubectl v1.37.4, helm v3.22.2, k9s v0.60.0, stern v1.35.0, kubectx/kubens v0.11.0, kubectl-neat v2.0.4, kubectl-tree v0.6.0, grpcurl v1.9.4, curlie v1.8.2.
+- crictl v1.38.0 and etcdctl/etcdutl v3.7.5 come from upstream releases, now checksum-verified (they were not before). crictl 1.38 because 1.37.0, the only 1.37 release, carries fixed Go findings; it uses the same CRI v1 API.
+- pip is removed from the image's two prebuilt Python venvs: nothing installs packages at runtime, and trivy flags the setuptools version pip records for its vendored code.
+- CI scans the diagnostic image, and the publish workflow scans it before pushing or signing: trivy 0.68.1 by digest, the same scanner and flags as kubernetes-in-finance's admission check. Nothing scanned the image before.
+- Operator impact: none expected in the commands; the tools are newer versions. k9s moved from 0.32 to 0.60 and helm from 3.17 to 3.22.
+
 ## [0.5.2] - 2026-12-05
 
 - The general-purpose debug pod (`debug-system/production-debug`) is no longer part of the standing install: it is gone from `gitops/base`, the `k8s/` kustomization and the Helm chart. It expires after 1 hour by design (ADR-SEC-001, residual risk 6), and nothing recreates a bare pod, so a Helm or Flux install that owned it either timed out waiting for it or reported Ready over a dead pod. On kubernetes-in-finance's lab both happened on 2026-12-05. Apply `k8s/debug-pod.yaml` when you want the pod, and delete it when done. Upgrading the chart deletes the old standing pod.

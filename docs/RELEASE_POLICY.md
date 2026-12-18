@@ -28,7 +28,7 @@ Behavior-impacting changes must update `CHANGELOG.md` with:
 
 ## Release checklist
 
-1. All CI gates pass (Python lint/tests, shell lint, secret scan, dependency audit)
+1. All CI gates pass (Python lint/tests, shell lint, secret scan, dependency audit, diagnostic image vulnerability scan)
 2. `CHANGELOG.md` updated
 3. Docs updated for any user-visible behavior
 4. Version updated/tagged according to semantic versioning
@@ -39,6 +39,8 @@ Behavior-impacting changes must update `CHANGELOG.md` with:
 
 - Third-party GitHub Actions in every workflow are pinned to immutable commit SHAs.
 - Dependency vulnerability scanning runs in CI on every push via `pip-audit`.
+- The diagnostic image is scanned in CI and again before the publish workflow pushes or signs it: trivy 0.68.1 by digest, fixed HIGH and CRITICAL vulnerabilities fail the build. These are the scanner and flags kubernetes-in-finance's admission check uses, so a published image is one that check accepts. From 0.5.3; 0.5.2 and earlier were never scanned and carry many such findings.
+- The bundled Go tools are built from source (`docker/build-go-tools.sh`) with the current Go toolchain and patched dependencies, each tag checked against a pinned commit. Their upstream release binaries carried fixed vulnerabilities even at their latest versions. kubectl is built from its published k8s.io modules with upstream's main package. crictl and etcdctl come from checksum-verified upstream releases.
 - The container publish workflow signs the published image and the Helm chart (keyless, cosign), attests the image's CycloneDX SBOM as a signed in-toto attestation, and publishes SLSA build provenance for both (`actions/attest-build-provenance`) to the registry and GitHub's attestation store.
 - The KPI publishing workflow includes a SHA256 manifest for its KPI output artifacts.
 - From 0.5.1. Earlier releases have only the signature and an attached, unsigned SBOM; do not describe those as attested.
