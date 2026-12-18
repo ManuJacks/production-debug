@@ -18,6 +18,21 @@
 #           The prod-debug-grant-reaper CronJob deletes it once that passes.
 #   Rule 5  An update cannot change or remove that expiry. Longer access is a
 #           new grant, so every extension is a separate, audited decision.
+#   Rule 6  Break-glass (ADR 009): prod-debug-breakglass-reader may only be
+#           bound by a ClusterRoleBinding named prod-debug-breakglass, to the
+#           production-debug ServiceAccount alone, with a ticket, an approver
+#           who is not the requester, and an expiry at most 1 h after creation
+#           (plus 10 min for clock skew).
+#   Rule 7  A break-glass binding cannot be updated; revoke and grant again.
+#
+# Rule 3 has one exception: the standing worker-inspector grant, a RoleBinding
+# to the namespaced Role prod-debug-inspector-reader in debug-inspector, the
+# namespace that holds only the inspector (k8s/worker-inspector.yaml).
+#
+# The second policy, production-debug-breakglass-gate, keeps break-glass to the
+# lab. It refuses the prod-debug-breakglass binding unless the ConfigMap
+# debug-system/production-debug-breakglass says enabled: "true". Only the lab
+# overlay (gitops/clusters/lab/) ships that ConfigMap; production does not.
 #
 # The platform (kubernetes-in-finance kubernetes/tenants/) owns the label.
 # Deleting a binding is never blocked, so revoking always works.
@@ -36,7 +51,7 @@ spec:
         resources: ["rolebindings", "clusterrolebindings"]
   variables:
     - name: debugRoles
-      expression: "['prod-debug-reader', 'prod-debug-log-reader', 'prod-debug-cluster-reader']"
+      expression: "['prod-debug-reader', 'prod-debug-log-reader', 'prod-debug-cluster-reader', 'prod-debug-breakglass-reader']"
     - name: refsDebugRole
       expression: >-
         object.roleRef.kind == 'ClusterRole' &&
@@ -50,6 +65,31 @@ spec:
           (s.kind == 'Group' && s.name == 'system:serviceaccounts:debug-system'))
     - name: isRoleBinding
       expression: "request.kind.kind == 'RoleBinding'"
+    - name: breakglassRole
+      expression: "'prod-debug-breakglass-reader'"
+    - name: refsBreakglass
+      expression: >-
+        object.roleRef.kind == 'ClusterRole' &&
+        object.roleRef.name == variables.breakglassRole
+    - name: oldRefsBreakglass
+      expression: >-
+        oldObject != null && oldObject.roleRef.kind == 'ClusterRole' &&
+        oldObject.roleRef.name == variables.breakglassRole
+    - name: isInspectorGrant
+      expression: >-
+        variables.isRoleBinding && request.namespace == 'debug-inspector' &&
+        object.roleRef.kind == 'Role' &&
+        object.roleRef.name == 'prod-debug-inspector-reader'
+    - name: ticket
+      expression: >-
+        has(object.metadata.annotations) &&
+        'production-debug/ticket' in object.metadata.annotations ?
+        object.metadata.annotations['production-debug/ticket'] : ''
+    - name: approvedBy
+      expression: >-
+        has(object.metadata.annotations) &&
+        'production-debug/approved-by' in object.metadata.annotations ?
+        object.metadata.annotations['production-debug/approved-by'] : ''
     - name: expiresAt
       expression: >-
         has(object.metadata.annotations) &&
@@ -70,7 +110,7 @@ spec:
     # Rule 1
     - expression: >-
         !variables.isRoleBinding || !variables.refsDebugRole ||
-        (!(request.namespace in ['kube-system', 'kube-public', 'kube-node-lease', 'debug-system']) &&
+        (!(request.namespace in ['kube-system', 'kube-public', 'kube-node-lease', 'debug-system', 'debug-inspector']) &&
          variables.nsApproved)
       messageExpression: >-
         'production-debug roles may only be bound in namespaces labelled
@@ -80,13 +120,15 @@ spec:
     # Rule 2
     - expression: >-
         variables.isRoleBinding || !variables.refsDebugRole ||
-        object.roleRef.name == 'prod-debug-cluster-reader'
+        object.roleRef.name in ['prod-debug-cluster-reader', variables.breakglassRole]
       messageExpression: >-
         object.roleRef.name + ' is namespace-scoped by design and must not be
         bound with a ClusterRoleBinding'
       reason: Forbidden
     # Rule 3
-    - expression: "!variables.bindsDebugIdentity || variables.refsDebugRole"
+    - expression: >-
+        !variables.bindsDebugIdentity || variables.refsDebugRole ||
+        variables.isInspectorGrant
       messageExpression: >-
         'the production-debug identity may only be bound to production-debug
         roles, not ' + object.roleRef.kind + '/' + object.roleRef.name
@@ -113,6 +155,35 @@ spec:
         'production-debug/expires-at cannot be changed on an existing grant
         (was "' + variables.oldExpiresAt + '"); revoke and grant again'
       reason: Forbidden
+    # Rule 6. Break-glass: one named, cluster-wide, approved, 1-hour grant.
+    - expression: >-
+        !variables.refsBreakglass || request.operation != 'CREATE' ||
+        (!variables.isRoleBinding &&
+         object.metadata.name == 'prod-debug-breakglass' &&
+         has(object.subjects) && size(object.subjects) == 1 &&
+         object.subjects[0].kind == 'ServiceAccount' &&
+         object.subjects[0].name == 'prod-debug-sa' &&
+         has(object.subjects[0].namespace) &&
+         object.subjects[0].namespace == 'debug-system' &&
+         variables.ticket != '' && variables.approvedBy != '' &&
+         variables.approvedBy != request.userInfo.username &&
+         variables.expiresAt.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$') &&
+         timestamp(variables.expiresAt) > timestamp(object.metadata.creationTimestamp) &&
+         timestamp(variables.expiresAt) - timestamp(object.metadata.creationTimestamp) <= duration('1h10m'))
+      messageExpression: >-
+        'break-glass access must be the ClusterRoleBinding prod-debug-breakglass
+        for debug-system/prod-debug-sa only, with production-debug/ticket,
+        production-debug/approved-by (not the requester, ' +
+        request.userInfo.username + ') and production-debug/expires-at within
+        1h of creation'
+      reason: Forbidden
+    # Rule 7
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        !(variables.refsBreakglass || variables.oldRefsBreakglass)
+      message: >-
+        a break-glass grant cannot be changed; revoke it and grant again
+      reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -121,3 +192,44 @@ metadata:
 spec:
   policyName: production-debug-access-guard
   validationActions: [Deny]
+---
+# Break-glass is lab only (ADR 009). The parameter ConfigMap
+# debug-system/production-debug-breakglass ships only in gitops/clusters/lab/. Without it,
+# parameterNotFoundAction: Deny refuses the break-glass binding. The policy
+# matches that one binding name, so no other request is affected.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: production-debug-breakglass-gate
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["clusterrolebindings"]
+        resourceNames: ["prod-debug-breakglass"]
+  validations:
+    - expression: >-
+        params != null && has(params.data) && 'enabled' in params.data &&
+        params.data['enabled'] == 'true'
+      message: >-
+        break-glass is not enabled on this cluster: it is lab only and needs
+        the ConfigMap debug-system/production-debug-breakglass from gitops/clusters/lab/
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: production-debug-breakglass-gate
+spec:
+  policyName: production-debug-breakglass-gate
+  validationActions: [Deny]
+  paramRef:
+    name: production-debug-breakglass
+    namespace: debug-system
+    parameterNotFoundAction: Deny

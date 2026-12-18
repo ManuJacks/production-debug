@@ -96,6 +96,13 @@ class TestDiagnosticPod:
         assert "add" not in sc["capabilities"]
         assert "limits" in container["resources"]
 
+    def test_pod_names_the_incident_for_the_mcp_server(self):
+        # Without it, every MCP tool call in demo step 5 is refused (ADR 010).
+        (pod,) = docs_by_kind()["Pod"]
+        (container,) = pod["spec"]["containers"]
+        env = {e["name"]: e["value"] for e in container.get("env", [])}
+        assert env["PRODUCTION_DEBUG_INCIDENT_ID"] == "DEMO-crashloop"
+
 
 class TestArchiveSafety:
     def _archive(self, tmp_path: Path, name: str, data: bytes = b"x") -> Path:

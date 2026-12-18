@@ -98,6 +98,8 @@ All criteria should be true before the exercise is marked complete.
 - A new responder continues the exercise from the written handoff without private coaching.
 - Decisions, owners, authorization needs, unknowns and independent verification are explicit.
 - KPI summary and KPI delta generated.
+- The session closed with `--detected-at` (the alert or report that started the response) and `--recovered-at` (when service was checked as restored), and the bundle's `evidence_completeness` is `complete`.
+- Incident timings recorded with `python3 -m production_debug.incident_timings`, and compared with earlier exercises of the same scenario ([incident-timings.md](../incident-timings.md)). Record the fault-injection time in the exercise record: time to detect is not in the bundle.
 - Incident record and tooling-outcome templates populated for the exercise.
 - Follow-up actions assigned with owners and target dates.
 

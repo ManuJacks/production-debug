@@ -10,6 +10,7 @@ permissions:
   contents: read
   packages: write
   id-token: write
+  attestations: write   # build provenance (actions/attest-build-provenance)
 
 env:
   REGISTRY: ghcr.io
@@ -47,6 +48,24 @@ jobs:
             type=semver,pattern={{version}}
             type=sha,format=short
 
+      # Nothing is pushed or signed unless the image passes the same scan the
+      # kubernetes-in-finance admission check runs (see ci.yml).
+      - name: Build image for the vulnerability gate
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25  # v5
+        with:
+          context: .
+          file: ./docker/Dockerfile
+          load: true
+          tags: production-debug:scan
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Scan for fixed HIGH and CRITICAL vulnerabilities
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            ghcr.io/aquasecurity/trivy:0.68.1@sha256:a93fd67162843c0f749002af9245fe9a2e5edc41445bd71d3949c803e95ef05b \
+            image --exit-code 1 --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            production-debug:scan
+
       - name: Build and push container image
         id: build-push
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25  # v5
@@ -57,6 +76,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac  # v3
@@ -71,6 +91,54 @@ jobs:
           format: 'cyclonedx-json'
           output-file: 'production-debug.sbom.json'
 
-      - name: Attach SBOM to Container Image with Cosign
+      # A signed attestation, not an attachment: `cosign attach sbom` stored
+      # the SBOM unsigned, so anyone who could push to the package could
+      # replace it. Verify with `cosign verify-attestation --type cyclonedx`.
+      - name: Attest the SBOM with Cosign (keyless, signed)
         run: |
-          cosign attach sbom --sbom production-debug.sbom.json "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build-push.outputs.digest }}"
+          cosign attest --yes --type cyclonedx \
+            --predicate production-debug.sbom.json \
+            "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build-push.outputs.digest }}"
+
+      # SLSA build provenance: which workflow, commit and runner built this
+      # digest. Verify with `gh attestation verify`.
+      - name: Attest build provenance for the image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build-push.outputs.digest }}
+          push-to-registry: true
+
+      # Releases only: the Helm chart, as a signed OCI artifact beside the
+      # image (charts/production-debug, generated from gitops/).
+      - name: Package, push and sign the Helm chart
+        id: chart
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          chart_version="$(sed -n 's/^version: //p' charts/production-debug/Chart.yaml)"
+          [ "$chart_version" = "$version" ] || {
+            echo "Chart.yaml version $chart_version does not match tag $GITHUB_REF_NAME"; exit 1; }
+          python3 scripts/build-helm-chart.py --check
+          helm package charts/production-debug --destination dist
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          printf '%s' "$REGISTRY_TOKEN" | helm registry login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
+          out="$(helm push "dist/production-debug-${version}.tgz" "oci://$REGISTRY/$owner/charts" 2>&1)"
+          echo "$out"
+          digest="$(sed -n 's/^Digest: //p' <<<"$out")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no chart digest"; exit 1; }
+          cosign sign --yes "$REGISTRY/$owner/charts/production-debug@$digest"
+          echo "chart: oci://$REGISTRY/$owner/charts/production-debug:$version@$digest" >> "$GITHUB_STEP_SUMMARY"
+          echo "name=$REGISTRY/$owner/charts/production-debug" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance for the Helm chart
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ${{ steps.chart.outputs.name }}
+          subject-digest: ${{ steps.chart.outputs.digest }}
+          push-to-registry: true

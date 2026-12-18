@@ -9,7 +9,7 @@ These exercises are designed for safe failure drilling in a disposable or dedica
 ### 1. Where Are Your Pods? Understanding Namespaces
 When you run `kubectl get pods`, kubectl queries only the **active/default namespace** unless instructed otherwise. In this lab setup:
 - **`default`**: Contains baseline cluster test workloads (e.g., `nettest-worker1`, `nettest-worker2`).
-- **`debug-system`**: Houses your active troubleshooting container (`production-debug`).
+- **`debug-system`**: Houses your troubleshooting container (`production-debug`), once you apply it with `kubectl apply -f k8s/debug-pod.yaml`. It expires after 1 hour; delete and re-apply it to keep working.
 - **`production-debug-lab`**: Houses the failure scenarios (e.g., `crashloop-demo`).
 
 To view pods across all namespaces at once:

@@ -1,0 +1,12 @@
+{{- /* Refuse combinations that would weaken production or break uninstall. */ -}}
+{{- if eq .Values.environment "production" }}
+{{- if .Values.breakglass.enabled }}
+{{- fail "breakglass.enabled is lab only (ADR 009): production has no break-glass" }}
+{{- end }}
+{{- if .Values.labEgress.enabled }}
+{{- fail "labEgress.enabled is lab only: production egress is decided per cluster" }}
+{{- end }}
+{{- end }}
+{{- if has .Release.Namespace (list "debug-system" "debug-operator" "debug-inspector") }}
+{{- fail (printf "install the release outside the namespaces it creates (not %s): helm install ... --namespace kube-system" .Release.Namespace) }}
+{{- end }}

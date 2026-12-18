@@ -1,6 +1,6 @@
 # ADR 008: Allowlisted, just-in-time diagnostic access
 
-- Status: Accepted
+- Status: Accepted; amended for the lab by [ADR 009](009-any-namespace-on-demand-and-lab-breakglass.md) (`*` allowlist entry, multi-namespace grants, break-glass)
 - Date: 2026-11-25
 - Deciders: Maintainers
 - Technical area: safety, operations

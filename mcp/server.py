@@ -5,12 +5,22 @@ Exposes sandboxed, read-only SRE diagnostic tools via standard JSON-RPC.
 
 from __future__ import annotations
 
+import base64
+import functools
+import inspect
 import json
+import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import deque
 from typing import Any
 
 try:
@@ -33,6 +43,7 @@ SAFE_HOST_REGEX = re.compile(
 )
 # Safe job name format for Jenkins jobs
 SAFE_JOB_NAME_REGEX = re.compile(r"^[a-zA-Z0-9._/-]{1,128}$")
+MAX_JENKINS_RESPONSE_BYTES = 1_000_000
 # Kubernetes names: RFC 1123 label (namespace, container) and subdomain (pod)
 K8S_LABEL_REGEX = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 K8S_SUBDOMAIN_REGEX = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
@@ -44,6 +55,9 @@ SAFE_REGISTRY_REGEX = re.compile(
 # _run_kubectl; mutation is additionally denied by the ServiceAccount's RBAC.
 KUBECTL_READ_ONLY_VERBS = frozenset({"get", "describe", "logs"})
 KUBECTL_TIMEOUT_SEC = 20
+# The worker inspector runs alone in this namespace (k8s/worker-inspector.yaml),
+# where the diagnostic identity has a standing read-only grant (ADR 009).
+INSPECTOR_NAMESPACE = "debug-inspector"
 MAX_TOOL_OUTPUT_CHARS = 64_000
 
 # Tool annotation definitions adhering to MCP spec requirements:
@@ -229,7 +243,7 @@ def inspect_worker_registry_trust_impl(
             "get",
             "pods",
             "-n",
-            "debug-system",
+            INSPECTOR_NAMESPACE,
             "-l",
             "app.kubernetes.io/name=prod-debug-worker-inspector",
             "--field-selector",
@@ -247,7 +261,7 @@ def inspect_worker_registry_trust_impl(
         }
 
     pod = pods["output"].strip()
-    logs = _run_kubectl(["logs", pod, "-n", "debug-system", "--tail=20"])
+    logs = _run_kubectl(["logs", pod, "-n", INSPECTOR_NAMESPACE, "--tail=20"])
     if logs.get("status") != "success":
         return {
             "status": "failed",
@@ -631,13 +645,55 @@ def probe_registry_v2_impl(
         return {"status": "error", "error": str(exc)}
 
 
+_CURL_USER_LINE = re.compile(
+    r"""^(?:--user|-u|user)\s*[=:]?\s*(?:"((?:[^"\\]|\\.)*)"|(\S+))\s*$"""
+)
+
+
+def _read_jenkins_credentials_file(path: str) -> str | None:
+    """Return the ``user:token`` pair from a curl-style config file, if any.
+
+    Only the ``user`` directive is honoured (``user = "name:token"``,
+    ``--user name:token`` or ``-u name:token``); other lines are ignored.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for raw in handle:
+                match = _CURL_USER_LINE.match(raw.strip())
+                if match:
+                    if match.group(1) is not None:
+                        return re.sub(r"\\(.)", r"\1", match.group(1))
+                    return match.group(2)
+    except OSError:
+        return None
+    return None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so credentials are never replayed to another URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def jenkins_get_job_info_impl(
-    jenkins_url: str = "http://jenkins.kif.io:8080",
+    jenkins_url: str | None = None,
     job_name: str | None = None,
     build_id: str | int | None = None,
     timeout_sec: int = 10,
 ) -> dict[str, Any]:
-    """Fetch read-only metadata about a Jenkins job or build from the controller."""
+    """Fetch read-only metadata about a Jenkins job or build from the controller.
+
+    Uses an HTTP GET from the standard library; no subprocess is started, so
+    credentials only ever travel in the request's Authorization header.
+    """
+    if jenkins_url is None:
+        jenkins_url = os.environ.get("JENKINS_URL", "").strip() or None
+    if jenkins_url is None:
+        return {
+            "status": "error",
+            "error": "No Jenkins controller: pass jenkins_url or set JENKINS_URL",
+        }
     if not isinstance(jenkins_url, str) or not (
         jenkins_url.startswith("http://") or jenkins_url.startswith("https://")
     ):
@@ -660,52 +716,413 @@ def jenkins_get_job_info_impl(
     else:
         endpoint = f"{endpoint}/api/json"
 
-    if not shutil.which("curl"):
-        return {"status": "error", "error": "curl executable not found in PATH"}
-
-    cmd = ["curl", "-sS", "-m", str(timeout_sec)]
-
-    # Check credentials from file or environment
+    # Credentials from file or environment; the file wins, as before.
     creds_file = os.environ.get(
         "JENKINS_CREDENTIALS_FILE", "/etc/jenkins-creds/credentials"
     )
-    user = os.environ.get("JENKINS_USER")
-    token = os.environ.get("JENKINS_TOKEN")
-
+    user_token = None
     if os.path.isfile(creds_file):
-        cmd += ["-K", creds_file]
-    elif user and token:
-        cmd += ["-u", f"{user}:{token}"]
+        user_token = _read_jenkins_credentials_file(creds_file)
+    if user_token is None:
+        user = os.environ.get("JENKINS_USER")
+        token = os.environ.get("JENKINS_TOKEN")
+        if user and token:
+            user_token = f"{user}:{token}"
 
-    cmd.append(endpoint)
+    request = urllib.request.Request(endpoint, method="GET")
+    request.add_header("Accept", "application/json")
+    if user_token:
+        encoded = base64.b64encode(user_token.encode("utf-8")).decode("ascii")
+        request.add_header("Authorization", f"Basic {encoded}")
 
+    opener = urllib.request.build_opener(_NoRedirect)
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout_sec + 2
-        )
-        if proc.returncode != 0:
-            return {
-                "status": "failed",
-                "returncode": proc.returncode,
-                "error": redact_text(proc.stderr[:1000]),
-            }
-
-        try:
-            data = json.loads(proc.stdout)
-            return {"status": "success", "endpoint": endpoint, "data": data}
-        except json.JSONDecodeError:
-            return {
-                "status": "success",
-                "endpoint": endpoint,
-                "raw_response": redact_text(proc.stdout[:2000]),
-            }
-    except subprocess.TimeoutExpired:
+        with opener.open(request, timeout=timeout_sec) as response:
+            body = response.read(MAX_JENKINS_RESPONSE_BYTES).decode(
+                "utf-8", errors="replace"
+            )
+    except urllib.error.HTTPError as exc:
+        detail = exc.read(1000).decode("utf-8", errors="replace")
+        return {
+            "status": "failed",
+            "http_status": exc.code,
+            "error": redact_text(f"HTTP {exc.code} {exc.reason}: {detail}"[:1000]),
+        }
+    except (TimeoutError, socket.timeout):
         return {
             "status": "error",
             "error": f"Jenkins API request timed out after {timeout_sec}s",
         }
-    except (subprocess.SubprocessError, OSError) as exc:
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            return {
+                "status": "error",
+                "error": f"Jenkins API request timed out after {timeout_sec}s",
+            }
+        return {"status": "failed", "error": redact_text(str(exc.reason)[:1000])}
+    except (OSError, ValueError) as exc:
+        return {"status": "error", "error": redact_text(str(exc)[:1000])}
+
+    try:
+        data = json.loads(body)
+        return {"status": "success", "endpoint": endpoint, "data": data}
+    except json.JSONDecodeError:
+        return {
+            "status": "success",
+            "endpoint": endpoint,
+            "raw_response": redact_text(body[:2000]),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Incident session: every tool call belongs to one incident (ADR 010)
+# ---------------------------------------------------------------------------
+#
+# The server always starts and lists its tools, so registries and sandboxes can
+# inspect it. Until PRODUCTION_DEBUG_INCIDENT_ID names an incident, every tool
+# refuses to run. The ID comes only from the environment of whoever launched
+# the server (scripts/incident-session.sh in-cluster): no tool can set or
+# change it, so the AI cannot invent the incident it is working on.
+
+INCIDENT_ID_ENV = "PRODUCTION_DEBUG_INCIDENT_ID"
+MCP_LOG_ENV = "PRODUCTION_DEBUG_MCP_LOG"
+DIAGNOSIS_DIR_ENV = "PRODUCTION_DEBUG_DIAGNOSIS_DIR"
+DEFAULT_DIAGNOSIS_DIR = "/tmp/incident-bundle/mcp"
+# Also a valid Kubernetes label value, so the same ID labels the session pods.
+INCIDENT_ID_REGEX = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$")
+RATE_LIMIT_ENV = "PRODUCTION_DEBUG_MAX_CALLS_PER_MINUTE"
+DEFAULT_MAX_CALLS_PER_MINUTE = 60
+MAX_CALLS_PER_MINUTE_CEILING = 600
+
+
+class RateLimiter:
+    """Sliding-window limit on tool calls, across all tools.
+
+    A model in a loop can call tools faster than anyone reads the results,
+    and every call reaches the Kubernetes API server, a registry or Jenkins.
+    Past the limit a call is refused, not queued, and the refusal is logged.
+    """
+
+    def __init__(self, max_calls: int, window_sec: float = 60.0) -> None:
+        self.max_calls = max_calls
+        self.window_sec = window_sec
+        self._calls: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def allow(self, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            while self._calls and now - self._calls[0] >= self.window_sec:
+                self._calls.popleft()
+            if len(self._calls) >= self.max_calls:
+                return False
+            self._calls.append(now)
+            return True
+
+
+def max_calls_per_minute() -> int:
+    """The limit from the environment: 1 to 600, else the default of 60."""
+    raw = os.environ.get(RATE_LIMIT_ENV, "").strip()
+    if raw.isdigit() and 1 <= int(raw) <= MAX_CALLS_PER_MINUTE_CEILING:
+        return int(raw)
+    return DEFAULT_MAX_CALLS_PER_MINUTE
+
+
+RATE_LIMITER = RateLimiter(max_calls_per_minute())
+
+NO_INCIDENT_MESSAGE = (
+    f"No incident: set {INCIDENT_ID_ENV} (letters, digits, '.', '_' or '-', "
+    "at most 63 characters) before starting the server. Every diagnostic "
+    "call is recorded against an incident."
+)
+# Result fields worth showing in the debug log; anything else (event lists,
+# pod descriptions, Jenkins JSON) stays out of it.
+_AUDIT_RESULT_KEYS = (
+    "status",
+    "error",
+    "http_status",
+    "returncode",
+    "verified",
+    "verify_code",
+    "verify_message",
+    "tls_error",
+    "node",
+    "pod",
+    "count",
+)
+_AUDIT_VALUE_CHARS = 300
+DIAGNOSIS_CONFIDENCE = ("low", "medium", "high")
+MAX_DIAGNOSIS_TEXT = 2000
+MAX_DIAGNOSIS_ITEM = 500
+MAX_DIAGNOSIS_ITEMS = 20
+
+_audit_logger = logging.getLogger("production_debug_mcp.audit")
+
+
+def session_incident_id() -> str | None:
+    """The incident this server works for, or None if unset or malformed."""
+    value = os.environ.get(INCIDENT_ID_ENV, "").strip()
+    return value if INCIDENT_ID_REGEX.match(value) else None
+
+
+def _open_private_append(path: str) -> int:
+    """Open a file for appending: never through a symlink, never world-readable."""
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    return os.open(path, flags, 0o640)
+
+
+def _configure_audit_log() -> None:
+    """Send the debug log to stderr and, when configured, to a file.
+
+    stdout carries JSON-RPC in stdio mode, so nothing here writes to it.
+    In the incident MCP pod the file is followed by the pod's main process,
+    which makes it readable with `kubectl logs` (ADR 010).
+    """
+    if _audit_logger.handlers:
+        return
+    _audit_logger.setLevel(logging.INFO)
+    _audit_logger.propagate = False
+    stderr_handler = logging.StreamHandler(sys.stderr)
+    stderr_handler.setFormatter(logging.Formatter("%(message)s"))
+    _audit_logger.addHandler(stderr_handler)
+    path = os.environ.get(MCP_LOG_ENV, "").strip()
+    if not path:
+        return
+    if not os.path.isabs(path):
+        _audit_logger.warning(
+            json.dumps(
+                {"event": "log_disabled", "reason": f"{MCP_LOG_ENV} must be absolute"}
+            )
+        )
+        return
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o750, exist_ok=True)
+        stream = os.fdopen(
+            _open_private_append(path), "a", buffering=1, encoding="utf-8"
+        )
+    except OSError as exc:
+        _audit_logger.warning(json.dumps({"event": "log_disabled", "reason": str(exc)}))
+        return
+    file_handler = logging.StreamHandler(stream)
+    file_handler.setFormatter(logging.Formatter("%(message)s"))
+    _audit_logger.addHandler(file_handler)
+
+
+def _audit_value(value: Any) -> Any:
+    if isinstance(value, bool | int | float) or value is None:
+        return value
+    if isinstance(value, list | tuple):
+        return [_audit_value(v) for v in list(value)[:MAX_DIAGNOSIS_ITEMS]]
+    return redact_text(str(value))[:_AUDIT_VALUE_CHARS]
+
+
+def audit(event: str, **fields: Any) -> dict[str, Any]:
+    """Write one redacted JSON line to the debug log and return it."""
+    record: dict[str, Any] = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "incident_id": session_incident_id(),
+        "event": event,
+    }
+    for key, value in fields.items():
+        if isinstance(value, dict):
+            record[key] = {k: _audit_value(v) for k, v in value.items()}
+        else:
+            record[key] = _audit_value(value)
+    _configure_audit_log()
+    _audit_logger.info(json.dumps(record))
+    return record
+
+
+# Outcomes, for the debug log and the metrics derived from it (docs/SLO.md).
+# The SLO counts only what the server got wrong: a target that is failing is
+# a correct answer, and a refused or invalid call is the caller's problem.
+OUTCOME_OK = "ok"  # the tool ran and its target answered as expected
+OUTCOME_TARGET_FAILED = "target_failed"  # the tool ran; the target is failing
+OUTCOME_INVALID_INPUT = "invalid_input"  # arguments refused before any work
+OUTCOME_REFUSED = "refused"  # no incident set
+OUTCOME_RATE_LIMITED = "rate_limited"
+OUTCOME_TIMEOUT = "timeout"  # no answer in time
+OUTCOME_ERROR = "error"  # the server could not do its job
+OUTCOME_EXCEPTION = "exception"  # an unexpected exception in the handler
+
+# Caller errors among status "error" results: what the arguments asked for
+# was refused before any work was done.
+_INVALID_INPUT_PREFIXES = (
+    "Invalid ",
+    "No Jenkins controller",
+    "this server works for",
+    "CA file not found",
+)
+_INVALID_INPUT_MARKERS = (" must be ", " must start with ")
+
+
+def classify_outcome(result: Any) -> str:
+    """One outcome per call, from the result the tool returned."""
+    if not isinstance(result, dict):
+        return OUTCOME_OK
+    status = result.get("status")
+    error = str(result.get("error") or "")
+    if status == "success":
+        return OUTCOME_OK
+    if status == "failed":
+        return OUTCOME_TARGET_FAILED
+    if error == NO_INCIDENT_MESSAGE:
+        return OUTCOME_REFUSED
+    if error.startswith("Rate limit:"):
+        return OUTCOME_RATE_LIMITED
+    if "timed out" in error:
+        return OUTCOME_TIMEOUT
+    if error.startswith(_INVALID_INPUT_PREFIXES) or any(
+        m in error for m in _INVALID_INPUT_MARKERS
+    ):
+        return OUTCOME_INVALID_INPUT
+    if status == "exception":
+        return OUTCOME_EXCEPTION
+    return OUTCOME_ERROR
+
+
+def incident_tool(name: str):
+    """Refuse the call without an incident; log every call with its outcome.
+
+    Applied under the MCP tool decorator, so it wraps exactly what the client
+    can call. functools.wraps keeps the signature the tool schema is built from.
+    """
+
+    def decorator(fn):
+        signature = inspect.signature(fn)
+
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            started = time.monotonic()
+            try:
+                arguments = dict(signature.bind_partial(*args, **kwargs).arguments)
+            except TypeError:
+                arguments = {}
+            incident = session_incident_id()
+            if incident is None:
+                result: dict[str, Any] = {
+                    "status": "error",
+                    "error": NO_INCIDENT_MESSAGE,
+                }
+            elif not RATE_LIMITER.allow():
+                result = {
+                    "status": "error",
+                    "error": (
+                        f"Rate limit: more than {RATE_LIMITER.max_calls} tool calls "
+                        f"in {RATE_LIMITER.window_sec:.0f} seconds. Wait, and call "
+                        f"less often; the operator can raise {RATE_LIMIT_ENV}."
+                    ),
+                    "incident_id": incident,
+                }
+            else:
+                try:
+                    result = fn(*args, **kwargs)
+                except Exception as exc:
+                    audit(
+                        "tool_call",
+                        tool=name,
+                        args=arguments,
+                        result={"status": "exception", "error": type(exc).__name__},
+                        outcome=OUTCOME_EXCEPTION,
+                        duration_ms=round((time.monotonic() - started) * 1000),
+                    )
+                    raise
+                if isinstance(result, dict):
+                    result = {**result, "incident_id": incident}
+            summary = (
+                {k: result[k] for k in _AUDIT_RESULT_KEYS if k in result}
+                if isinstance(result, dict)
+                else {}
+            )
+            audit(
+                "tool_call",
+                tool=name,
+                args=arguments,
+                result=summary,
+                outcome=classify_outcome(result),
+                duration_ms=round((time.monotonic() - started) * 1000),
+            )
+            return result
+
+        return wrapper
+
+    return decorator
+
+
+def _text(value: Any, field: str, limit: int) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be non-empty text")
+    if len(value) > limit:
+        raise ValueError(f"{field} is longer than {limit} characters")
+    return redact_text(value.strip())
+
+
+def _text_list(value: Any, field: str, required: bool) -> list[str]:
+    if value is None and not required:
+        return []
+    if not isinstance(value, list) or (required and not value):
+        raise ValueError(f"{field} must be a list of text items")
+    if len(value) > MAX_DIAGNOSIS_ITEMS:
+        raise ValueError(f"{field} has more than {MAX_DIAGNOSIS_ITEMS} items")
+    return [_text(item, field, MAX_DIAGNOSIS_ITEM) for item in value]
+
+
+def record_diagnosis_impl(
+    summary: str,
+    likely_cause: str,
+    evidence: list[str],
+    confidence: str,
+    recommended_actions: list[str] | None = None,
+    output_dir: str | None = None,
+) -> dict[str, Any]:
+    """Append the AI's diagnosis for the session's incident to diagnoses.jsonl.
+
+    The record is an opinion for the human operator, who decides and acts. It
+    changes nothing outside the server's own output directory.
+    """
+    incident = session_incident_id()
+    if incident is None:
+        return {"status": "error", "error": NO_INCIDENT_MESSAGE}
+    if confidence not in DIAGNOSIS_CONFIDENCE:
+        return {
+            "status": "error",
+            "error": f"confidence must be one of {', '.join(DIAGNOSIS_CONFIDENCE)}",
+        }
+    try:
+        record = {
+            "incident_id": incident,
+            "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "author": "production-debug-mcp (AI opinion; a human decides)",
+            "summary": _text(summary, "summary", MAX_DIAGNOSIS_TEXT),
+            "likely_cause": _text(likely_cause, "likely_cause", MAX_DIAGNOSIS_TEXT),
+            "evidence": _text_list(evidence, "evidence", required=True),
+            "confidence": confidence,
+            "recommended_actions": _text_list(
+                recommended_actions, "recommended_actions", required=False
+            ),
+        }
+    except ValueError as exc:
         return {"status": "error", "error": str(exc)}
+
+    directory = output_dir or os.environ.get(DIAGNOSIS_DIR_ENV) or DEFAULT_DIAGNOSIS_DIR
+    path = os.path.join(directory, "diagnoses.jsonl")
+    try:
+        os.makedirs(directory, mode=0o750, exist_ok=True)
+        with os.fdopen(_open_private_append(path), "a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record) + "\n")
+    except OSError as exc:
+        return {"status": "error", "error": f"could not record diagnosis: {exc}"}
+
+    # The operator's console follows the debug log, so the opinion shows up
+    # there as soon as it is recorded.
+    audit(
+        "diagnosis",
+        summary=record["summary"],
+        likely_cause=record["likely_cause"],
+        confidence=confidence,
+        recommended_actions=record["recommended_actions"],
+    )
+    return {"status": "success", "recorded_at": record["recorded_at"], "path": path}
 
 
 # Initialize FastMCP if available, otherwise provide mock decorator pattern
@@ -747,6 +1164,7 @@ _decorator_source = mcp if mcp is not None else _MockDecorator
         "openWorldHint": True,
     },
 )
+@incident_tool("run_dns_probe")
 def run_dns_probe(domain: str, nameserver: str | None = None) -> dict[str, Any]:
     """Diagnose DNS resolution, query latency, and record availability."""
     return run_dns_probe_impl(domain, nameserver)
@@ -763,6 +1181,7 @@ def run_dns_probe(domain: str, nameserver: str | None = None) -> dict[str, Any]:
         "openWorldHint": True,
     },
 )
+@incident_tool("check_azure_workload_identity")
 def check_azure_workload_identity() -> dict[str, Any]:
     """Audit Azure Workload Identity and IMDS reachability."""
     return check_azure_workload_identity_impl()
@@ -787,6 +1206,7 @@ def check_azure_workload_identity() -> dict[str, Any]:
         "openWorldHint": True,
     },
 )
+@incident_tool("capture_network_trace_summary")
 def capture_network_trace_summary(
     interface: str = "eth0", duration_sec: int = 5
 ) -> dict[str, Any]:
@@ -805,9 +1225,52 @@ def capture_network_trace_summary(
         "openWorldHint": False,
     },
 )
-def generate_incident_bundle(incident_id: str = "INCIDENT") -> dict[str, Any]:
+@incident_tool("generate_incident_bundle")
+def generate_incident_bundle(incident_id: str | None = None) -> dict[str, Any]:
     """Create an incident archive with best-effort sensitive-pattern redaction."""
-    return generate_incident_bundle_impl(incident_id)
+    session = session_incident_id()
+    if incident_id is not None and incident_id.strip() != session:
+        return {
+            "status": "error",
+            "error": f"this server works for incident {session}; it cannot bundle another",
+        }
+    return generate_incident_bundle_impl(session or "INCIDENT")
+
+
+@_decorator_source.tool(
+    name="record_diagnosis",
+    description=(
+        "Record your diagnosis of the session's incident for the human operator: "
+        "a summary, the likely cause, the evidence it rests on, your confidence, "
+        "and optional recommended actions. It is an opinion; the operator "
+        "decides and performs any remediation. Appends one redacted JSON line "
+        "to the server's own diagnosis file and debug log; changes nothing in "
+        "the cluster or on any host."
+    ),
+    # Inline, like every tool's: registry scanners read the decorator's
+    # source and do not resolve names. Appends to a local file in the
+    # server's own output directory: not read-only, but it changes nothing
+    # in the cluster or on any host.
+    annotations={
+        "title": "Record Diagnosis",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+)
+@incident_tool("record_diagnosis")
+def record_diagnosis(
+    summary: str,
+    likely_cause: str,
+    evidence: list[str],
+    confidence: str,
+    recommended_actions: list[str] | None = None,
+) -> dict[str, Any]:
+    """Record the AI's diagnosis for the human operator (an opinion, not an action)."""
+    return record_diagnosis_impl(
+        summary, likely_cause, evidence, confidence, recommended_actions
+    )
 
 
 @_decorator_source.tool(
@@ -821,6 +1284,7 @@ def generate_incident_bundle(incident_id: str = "INCIDENT") -> dict[str, Any]:
         "openWorldHint": False,
     },
 )
+@incident_tool("k8s_list_pods")
 def k8s_list_pods(namespace: str) -> dict[str, Any]:
     """List pods in a namespace (read-only)."""
     return k8s_list_pods_impl(namespace)
@@ -837,6 +1301,7 @@ def k8s_list_pods(namespace: str) -> dict[str, Any]:
         "openWorldHint": False,
     },
 )
+@incident_tool("k8s_get_events")
 def k8s_get_events(namespace: str) -> dict[str, Any]:
     """List namespace events (read-only)."""
     return k8s_get_events_impl(namespace)
@@ -853,6 +1318,7 @@ def k8s_get_events(namespace: str) -> dict[str, Any]:
         "openWorldHint": False,
     },
 )
+@incident_tool("k8s_describe_pod")
 def k8s_describe_pod(namespace: str, pod: str) -> dict[str, Any]:
     """Describe a pod (read-only)."""
     return k8s_describe_pod_impl(namespace, pod)
@@ -869,6 +1335,7 @@ def k8s_describe_pod(namespace: str, pod: str) -> dict[str, Any]:
         "openWorldHint": False,
     },
 )
+@incident_tool("k8s_get_pod_logs")
 def k8s_get_pod_logs(
     namespace: str,
     pod: str,
@@ -891,6 +1358,7 @@ def k8s_get_pod_logs(
         "openWorldHint": False,
     },
 )
+@incident_tool("inspect_worker_registry_trust")
 def inspect_worker_registry_trust(
     node: str,
     registry: str = "10.97.0.1:5443",
@@ -909,6 +1377,7 @@ def inspect_worker_registry_trust(
         "openWorldHint": True,
     },
 )
+@incident_tool("check_tls_handshake")
 def check_tls_handshake(
     host: str,
     port: int = 443,
@@ -930,6 +1399,7 @@ def check_tls_handshake(
         "openWorldHint": True,
     },
 )
+@incident_tool("probe_registry_v2")
 def probe_registry_v2(
     host: str,
     port: int = 443,
@@ -942,17 +1412,22 @@ def probe_registry_v2(
 
 @_decorator_source.tool(
     name="jenkins_get_job_info",
-    description="Run curl to fetch Jenkins job or build metadata without issuing a Jenkins mutation.",
+    description=(
+        "Read-only: fetch Jenkins job or build metadata with an HTTP GET; never "
+        "issues a Jenkins mutation. The controller is jenkins_url, or JENKINS_URL "
+        "when it is omitted; there is no built-in default."
+    ),
     annotations={
         "title": "Jenkins Job Info",
-        "readOnlyHint": False,
+        "readOnlyHint": True,
         "destructiveHint": False,
-        "idempotentHint": False,
+        "idempotentHint": True,
         "openWorldHint": True,
     },
 )
+@incident_tool("jenkins_get_job_info")
 def jenkins_get_job_info(
-    jenkins_url: str = "http://jenkins.kif.io:8080",
+    jenkins_url: str | None = None,
     job_name: str | None = None,
     build_id: str | int | None = None,
     timeout_sec: int = 10,
@@ -961,59 +1436,62 @@ def jenkins_get_job_info(
     return jenkins_get_job_info_impl(jenkins_url, job_name, build_id, timeout_sec)
 
 
+# Every tool a client can call, already wrapped by incident_tool. The
+# fallback loop below dispatches through this table, never to an *_impl
+# function, so it enforces the same incident gate and debug log as FastMCP.
+_TOOLS = {
+    "run_dns_probe": run_dns_probe,
+    "check_azure_workload_identity": check_azure_workload_identity,
+    "capture_network_trace_summary": capture_network_trace_summary,
+    "generate_incident_bundle": generate_incident_bundle,
+    "record_diagnosis": record_diagnosis,
+    "k8s_list_pods": k8s_list_pods,
+    "k8s_get_events": k8s_get_events,
+    "k8s_describe_pod": k8s_describe_pod,
+    "k8s_get_pod_logs": k8s_get_pod_logs,
+    "inspect_worker_registry_trust": inspect_worker_registry_trust,
+    "check_tls_handshake": check_tls_handshake,
+    "probe_registry_v2": probe_registry_v2,
+    "jenkins_get_job_info": jenkins_get_job_info,
+}
+
+
 def main():
+    # Starts with or without an incident, so registries can list the tools;
+    # without one, every tool call is refused (see incident_tool).
+    incident = session_incident_id()
+    audit(
+        "server_start",
+        incident_ready=incident is not None,
+        note=None if incident else NO_INCIDENT_MESSAGE,
+    )
     if mcp:
         mcp.run(show_banner=False)
-    else:
-        # Fallback JSON-RPC stdio loop if fastmcp is not installed
-        import sys
-
-        print(
-            json.dumps(
-                {"status": "ready", "server": "production-debug-mcp-standalone"}
-            ),
-            flush=True,
-        )
-        for line in sys.stdin:
-            try:
-                req = json.loads(line)
-                method = req.get("method")
-                params = req.get("params", {})
-                req_id = req.get("id")
-
-                if method == "run_dns_probe":
-                    res = run_dns_probe_impl(**params)
-                elif method == "check_azure_workload_identity":
-                    res = check_azure_workload_identity_impl()
-                elif method == "capture_network_trace_summary":
-                    res = capture_network_trace_summary_impl(**params)
-                elif method == "generate_incident_bundle":
-                    res = generate_incident_bundle_impl(**params)
-                elif method == "k8s_list_pods":
-                    res = k8s_list_pods_impl(**params)
-                elif method == "k8s_get_events":
-                    res = k8s_get_events_impl(**params)
-                elif method == "k8s_describe_pod":
-                    res = k8s_describe_pod_impl(**params)
-                elif method == "k8s_get_pod_logs":
-                    res = k8s_get_pod_logs_impl(**params)
-                elif method == "inspect_worker_registry_trust":
-                    res = inspect_worker_registry_trust_impl(**params)
-                elif method == "check_tls_handshake":
-                    res = check_tls_handshake_impl(**params)
-                elif method == "probe_registry_v2":
-                    res = probe_registry_v2_impl(**params)
-                elif method == "jenkins_get_job_info":
-                    res = jenkins_get_job_info_impl(**params)
-                else:
-                    res = {"error": f"Unknown method {method}"}
-
-                print(
-                    json.dumps({"jsonrpc": "2.0", "id": req_id, "result": res}),
-                    flush=True,
-                )
-            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
-                print(json.dumps({"jsonrpc": "2.0", "error": str(e)}), flush=True)
+        return
+    # Fallback JSON-RPC stdio loop if fastmcp is not installed
+    print(
+        json.dumps({"status": "ready", "server": "production-debug-mcp-standalone"}),
+        flush=True,
+    )
+    for line in sys.stdin:
+        try:
+            req = json.loads(line)
+            method = req.get("method")
+            params = req.get("params") or {}
+            req_id = req.get("id")
+            tool = _TOOLS.get(method)
+            if tool is None:
+                res = {"error": f"Unknown method {method}"}
+            elif not isinstance(params, dict):
+                raise TypeError("params must be an object")
+            else:
+                res = tool(**params)
+            print(
+                json.dumps({"jsonrpc": "2.0", "id": req_id, "result": res}),
+                flush=True,
+            )
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
+            print(json.dumps({"jsonrpc": "2.0", "error": str(e)}), flush=True)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,15 @@
+# Lab cluster: the shared base plus break-glass (ADR 009) and the MCP pod's
+# lab egress to Jenkins, the registry and the kubeadm API server (ADR 010).
+#
+#   kubectl apply -k gitops/clusters/lab
+#
+# Production (gitops/clusters/production) does not include breakglass.yaml, so
+# it has neither the break-glass role nor the ConfigMap that the
+# production-debug-breakglass-gate admission policy requires.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+  - breakglass.yaml
+  - mcp-egress.yaml

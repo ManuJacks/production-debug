@@ -10,10 +10,13 @@ Tests:
 from __future__ import annotations
 
 import base64
+import http.server
 import json
 import subprocess
 import tarfile
+import threading
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -39,8 +42,8 @@ from mcp.server import (
     k8s_get_events,
     k8s_get_pod_logs,
     k8s_list_pods,
-    probe_registry_v2_impl,
     probe_registry_v2,
+    probe_registry_v2_impl,
     run_dns_probe,
     run_dns_probe_impl,
 )
@@ -115,11 +118,18 @@ class TestMCPToolAnnotations:
                     assert isinstance(annotations[key], bool)
 
     def test_external_probe_tools_advertise_process_execution(self):
-        for tool in (check_tls_handshake, probe_registry_v2, jenkins_get_job_info):
+        for tool in (check_tls_handshake, probe_registry_v2):
             annotations = getattr(tool, "_mcp_annotations")
             assert annotations["readOnlyHint"] is False
             assert annotations["destructiveHint"] is False
             assert annotations["idempotentHint"] is False
+
+    def test_jenkins_tool_is_read_only_http_get(self):
+        annotations = getattr(jenkins_get_job_info, "_mcp_annotations")
+        assert annotations["readOnlyHint"] is True
+        assert annotations["destructiveHint"] is False
+        assert annotations["idempotentHint"] is True
+        assert annotations["openWorldHint"] is True
 
 
 class TestInputSanitizationAndInjectionSafety:
@@ -406,12 +416,15 @@ class TestFailureHandlingAndTimeoutResilience:
         assert res["evidence"]["ca_reference_present"] is True
         assert run_kubectl.call_args_list[0].args[0][0:2] == ["get", "pods"]
         assert run_kubectl.call_args_list[1].args[0][0] == "logs"
+        for call in run_kubectl.call_args_list:
+            args = call.args[0]
+            assert args[args.index("-n") + 1] == "debug-inspector"
 
     def test_worker_inspector_manifest_is_pinned_and_read_only(self):
         manifest = list(
             yaml.safe_load_all(Path("k8s/worker-inspector.yaml").read_text())
         )
-        daemonset = manifest[2]
+        (daemonset,) = [d for d in manifest if d["kind"] == "DaemonSet"]
         container = daemonset["spec"]["template"]["spec"]["containers"][0]
         assert "@sha256:" in container["image"]
         assert container["securityContext"]["readOnlyRootFilesystem"] is True
@@ -423,6 +436,60 @@ class TestFailureHandlingAndTimeoutResilience:
         )
         mount = container["volumeMounts"][0]
         assert mount["readOnly"] is True
+
+    def test_worker_inspector_has_its_own_namespace_and_narrow_grant(self):
+        manifest = list(
+            yaml.safe_load_all(Path("k8s/worker-inspector.yaml").read_text())
+        )
+        namespaced = [d for d in manifest if d["kind"] != "Namespace"]
+        assert {d["metadata"]["namespace"] for d in namespaced} == {"debug-inspector"}
+        (reader,) = [
+            d
+            for d in manifest
+            if d["kind"] == "Role"
+            and d["metadata"]["name"] == "prod-debug-inspector-reader"
+        ]
+        assert reader["rules"] == [
+            {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list"]},
+            {"apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"]},
+        ]
+        (binding,) = [d for d in manifest if d["kind"] == "RoleBinding"]
+        assert binding["roleRef"] == {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "Role",
+            "name": "prod-debug-inspector-reader",
+        }
+        assert binding["subjects"] == [
+            {
+                "kind": "ServiceAccount",
+                "name": "prod-debug-sa",
+                "namespace": "debug-system",
+            }
+        ]
+        # Only the inspector runs here, so pods/log reaches nothing else.
+        workload_kinds = {
+            "DaemonSet",
+            "Deployment",
+            "Pod",
+            "StatefulSet",
+            "Job",
+            "CronJob",
+        }
+        workloads = [d for d in manifest if d["kind"] in workload_kinds]
+        assert [w["metadata"]["name"] for w in workloads] == [
+            "prod-debug-worker-inspector"
+        ]
+        (netpol,) = [d for d in manifest if d["kind"] == "NetworkPolicy"]
+        assert netpol["spec"] == {
+            "podSelector": {},
+            "policyTypes": ["Ingress", "Egress"],
+        }
+
+    def test_worker_inspector_copies_are_identical(self):
+        assert (
+            Path("k8s/worker-inspector.yaml").read_text()
+            == Path("gitops/base/worker-inspector.yaml").read_text()
+        )
 
     def test_check_tls_handshake_success_and_failure_parsing(self):
         fake_output = (
@@ -473,35 +540,127 @@ class TestFailureHandlingAndTimeoutResilience:
             assert res["tls_error"] is not None
             assert "unknown authority" in res["tls_error"]
 
-    def test_jenkins_get_job_info_endpoint_resolution(self):
-        calls = []
-
-        def fake_run(cmd, **kwargs):
-            calls.append(cmd)
-            return subprocess.CompletedProcess(
-                cmd,
-                0,
-                stdout=json.dumps({"name": "smoke-test", "builds": []}),
-                stderr="",
-            )
-
+    def test_jenkins_get_job_info_sends_basic_auth_without_subprocess(
+        self, jenkins_server
+    ):
+        url, seen = jenkins_server
         with (
-            patch("shutil.which", return_value="/usr/bin/curl"),
-            patch("subprocess.run", side_effect=fake_run),
+            patch("subprocess.run") as run,
             patch.dict(
-                "os.environ", {"JENKINS_USER": "admin", "JENKINS_TOKEN": "token123"}
+                "os.environ",
+                {
+                    "JENKINS_CREDENTIALS_FILE": "/nonexistent",
+                    "JENKINS_USER": "admin",
+                    "JENKINS_TOKEN": 'tok"en\\123',
+                },
             ),
         ):
             res = jenkins_get_job_info_impl(
-                jenkins_url="http://jenkins.kif.io:8080",
-                job_name="platform-registry-smoke-test",
-                build_id=26,
+                jenkins_url=url, job_name="platform-registry-smoke-test", build_id=26
             )
-            assert res["status"] == "success"
-            assert (
-                "http://jenkins.kif.io:8080/job/platform-registry-smoke-test/26/api/json"
-                in calls[0]
+        run.assert_not_called()
+        assert res["status"] == "success"
+        assert res["endpoint"] == f"{url}/job/platform-registry-smoke-test/26/api/json"
+        assert res["data"]["name"] == "smoke-test"
+        assert seen[0]["path"] == "/job/platform-registry-smoke-test/26/api/json"
+        expected = base64.b64encode(b'admin:tok"en\\123').decode()
+        assert seen[0]["authorization"] == f"Basic {expected}"
+
+    def test_jenkins_get_job_info_reads_credentials_file(
+        self, jenkins_server, tmp_path
+    ):
+        url, seen = jenkins_server
+        creds = tmp_path / "credentials"
+        creds.write_text('# comment\nuser = "filed:s3cr\\"et"\n')
+        with patch.dict(
+            "os.environ",
+            {"JENKINS_CREDENTIALS_FILE": str(creds), "JENKINS_TOKEN": "ignored"},
+        ):
+            res = jenkins_get_job_info_impl(jenkins_url=url)
+        assert res["status"] == "success"
+        assert seen[0]["path"] == "/api/json"
+        expected = base64.b64encode(b'filed:s3cr"et').decode()
+        assert seen[0]["authorization"] == f"Basic {expected}"
+
+    def test_jenkins_get_job_info_without_credentials_sends_no_auth(
+        self, jenkins_server
+    ):
+        url, seen = jenkins_server
+        with patch.dict(
+            "os.environ", {"JENKINS_CREDENTIALS_FILE": "/nonexistent"}, clear=True
+        ):
+            res = jenkins_get_job_info_impl(jenkins_url=url)
+        assert res["status"] == "success"
+        assert seen[0]["authorization"] is None
+
+    def test_jenkins_get_job_info_does_not_follow_redirects(self, jenkins_server):
+        url, seen = jenkins_server
+        with patch.dict(
+            "os.environ",
+            {
+                "JENKINS_CREDENTIALS_FILE": "/nonexistent",
+                "JENKINS_USER": "admin",
+                "JENKINS_TOKEN": "token123",
+            },
+        ):
+            res = jenkins_get_job_info_impl(jenkins_url=url, job_name="redirect-me")
+        assert res["status"] == "failed"
+        assert res["http_status"] == 302
+        assert [r["path"] for r in seen] == ["/job/redirect-me/api/json"]
+
+    def test_jenkins_get_job_info_reports_http_errors(self, jenkins_server):
+        url, _ = jenkins_server
+        with patch.dict(
+            "os.environ", {"JENKINS_CREDENTIALS_FILE": "/nonexistent"}, clear=True
+        ):
+            res = jenkins_get_job_info_impl(jenkins_url=url, job_name="missing")
+        assert res["status"] == "failed"
+        assert res["http_status"] == 404
+
+    def test_jenkins_get_job_info_connection_refused(self):
+        with patch.dict(
+            "os.environ", {"JENKINS_CREDENTIALS_FILE": "/nonexistent"}, clear=True
+        ):
+            res = jenkins_get_job_info_impl(
+                jenkins_url="http://127.0.0.1:1", timeout_sec=2
             )
-            assert "-u" in calls[0]
-            assert "admin:token123" in calls[0]
-            assert res["data"]["name"] == "smoke-test"
+        assert res["status"] == "failed"
+        assert "error" in res
+
+
+@pytest.fixture
+def jenkins_server():
+    """A local HTTP server standing in for a Jenkins controller."""
+    seen: list[dict[str, Any]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(
+                {"path": self.path, "authorization": self.headers.get("Authorization")}
+            )
+            if self.path.startswith("/job/redirect-me/"):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:1/elsewhere")
+                self.end_headers()
+                return
+            if self.path.startswith("/job/missing/"):
+                self.send_error(404, "Not Found")
+                return
+            body = json.dumps({"name": "smoke-test", "builds": []}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}", seen
+    finally:
+        server.shutdown()
+        server.server_close()

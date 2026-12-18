@@ -22,7 +22,7 @@ Specifically:
 - An internal MCP server runs within or adjacent to the debug container.
 - **No target-system remediation through MCP**: Exposed diagnostics must not mutate target infrastructure. Generating an incident bundle writes local evidence files and is not a read-only operation on the local filesystem.
 - **No Direct Shell Execution via MCP**: The MCP server does not provide arbitrary bash/eval tools.
-- **Auditability**: Tool activity should be attributable and recorded where the MCP host provides caller metadata and audit storage.
+- **Auditability**: Tool activity should be attributable and recorded where the MCP host provides caller metadata and audit storage. (ADR 010: every call is attributed to an incident and written to the server's debug log.)
 - **Sensitive-output handling**: Avoid returning secret values. Where sanitization is implemented, treat it as defense in depth, not a guarantee; operators must review evidence before sharing.
 
 ## Consequences
@@ -32,4 +32,4 @@ Specifically:
 
 ## Implementation status and limitations
 
-This ADR records the intended safety contract, not proof that every control is implemented. The current server does not provide comprehensive per-tool audit logging or sanitize every diagnostic response. The bundle script attempts best-effort pattern-based redaction, which can fail without blocking bundle creation. Do not treat MCP output or generated bundles as guaranteed secret-free or tamper-proof.
+This ADR records the intended safety contract, not proof that every control is implemented. Since [ADR 010](010-incident-sessions-mcp-pod-and-operator-pod.md), every tool call is refused without an incident ID and recorded in a redacted debug log (incident, tool, arguments, outcome fields, duration); that log is a file, not tamper-proof audit storage, and the server does not sanitize every diagnostic response. The bundle script attempts best-effort pattern-based redaction, which can fail without blocking bundle creation. Do not treat MCP output or generated bundles as guaranteed secret-free or tamper-proof.

@@ -72,8 +72,8 @@ jobs:
           actionlint .github/workflows/*.yml
       - name: Check bash syntax and lint
         run: |
-          bash -n scripts/*.sh vm/*.sh dev-lab/*.sh demo/*.sh scenarios/run.sh
-          shellcheck scripts/*.sh vm/*.sh dev-lab/*.sh demo/*.sh scenarios/run.sh
+          bash -n scripts/*.sh vm/*.sh dev-lab/*.sh demo/*.sh scenarios/run.sh docker/*.sh
+          shellcheck scripts/*.sh vm/*.sh dev-lab/*.sh demo/*.sh scenarios/run.sh docker/*.sh
 
   lint-python:
     runs-on: ubuntu-latest
@@ -107,6 +107,16 @@ jobs:
       - name: Run test suite with reproducible JUnit & coverage reports
         run: |
           python3 -m pytest -v --junitxml=test-results.xml
+      # SLO recording rules and alerts (docs/SLO.md), including the cases
+      # that must not fire. Same Prometheus image as kubernetes-in-finance.
+      - name: Prometheus rules check and unit tests
+        env:
+          PROMETHEUS_IMAGE: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+        run: |
+          docker run --rm -v "$PWD/monitoring/prometheus:/rules:ro" -w /rules \
+            --entrypoint promtool "$PROMETHEUS_IMAGE" check rules production-debug.rules.yml
+          docker run --rm -v "$PWD/monitoring/prometheus:/rules:ro" -w /rules \
+            --entrypoint promtool "$PROMETHEUS_IMAGE" test rules production-debug.rules.test.yml
       - name: Upload reproducible test report
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         if: always()
@@ -133,9 +143,39 @@ jobs:
       - name: Scan pinned inspector image
         run: |
           docker run --rm \
-            aquasec/trivy:0.58.1 \
-            image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed \
+            ghcr.io/aquasecurity/trivy:0.68.1@sha256:a93fd67162843c0f749002af9245fe9a2e5edc41445bd71d3949c803e95ef05b \
+            image --exit-code 1 --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
             busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+
+  # The image releases publish. Same scanner, version and flags as the
+  # kubernetes-in-finance admission scan (scripts/supply-chain/verify-images.sh),
+  # so an image that passes here is not refused there. v0.5.2 shipped with 22
+  # critical and 569 high fixed vulnerabilities because nothing scanned it.
+  diagnostic-image-scan:
+    name: Diagnostic image vulnerability gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
+      - name: Build diagnostic image
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25  # v5
+        with:
+          context: .
+          file: ./docker/Dockerfile
+          load: true
+          tags: production-debug:scan
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Scan for fixed HIGH and CRITICAL vulnerabilities
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            ghcr.io/aquasecurity/trivy:0.68.1@sha256:a93fd67162843c0f749002af9245fe9a2e5edc41445bd71d3949c803e95ef05b \
+            image --exit-code 1 --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            production-debug:scan
 
   e2e-incident-demo:
     name: End-to-end incident demo (kind)
@@ -169,7 +209,11 @@ jobs:
       - name: Deploy worker inspector security fixture
         run: |
           kubectl apply -f k8s/rbac.yaml -f k8s/worker-inspector.yaml
-          kubectl -n debug-system rollout status daemonset/prod-debug-worker-inspector --timeout=180s
+          kubectl -n debug-inspector rollout status daemonset/prod-debug-worker-inspector --timeout=180s
+          kubectl auth can-i get pods --subresource=log -n debug-inspector \
+            --as=system:serviceaccount:debug-system:prod-debug-sa | grep -qx yes
+          kubectl auth can-i get pods --subresource=log -n debug-system \
+            --as=system:serviceaccount:debug-system:prod-debug-sa | grep -qx no
 
       - name: Load image into kind
         run: kind load docker-image production-debug:ci --name pd-e2e
@@ -193,7 +237,13 @@ jobs:
       - name: Admission policy guards production-debug access (live cases)
         run: |
           kubectl apply -f k8s/rbac.yaml -f k8s/admission-policy.yaml
+          kubectl apply -f gitops/clusters/lab/breakglass.yaml
           bash scripts/test-access-guard.sh kind-pd-e2e
+
+      - name: Incident-session policies guard the operator (live cases)
+        run: |
+          kubectl apply -f k8s/incident-session.yaml
+          bash scripts/test-operator-guard.sh kind-pd-e2e
 
       - name: Grant reaper removes expired grants (live)
         run: |
@@ -207,3 +257,67 @@ jobs:
           name: incident-archive
           path: incident-output
           if-no-files-found: ignore
+
+  helm-chart-lifecycle:
+    name: Helm chart lifecycle (kind)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
+      - name: Build diagnostic image
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25  # v5
+        with:
+          context: .
+          file: ./docker/Dockerfile
+          load: true
+          tags: production-debug:ci
+          cache-from: type=gha
+      - name: Create kind cluster
+        uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc  # v1
+        with:
+          cluster_name: pd-helm
+      - name: Load image into kind
+        run: kind load docker-image production-debug:ci --name pd-helm
+
+      - name: Chart is up to date and lints
+        run: |
+          python3 scripts/build-helm-chart.py --check
+          helm lint charts/production-debug
+          helm lint charts/production-debug -f charts/production-debug/ci/lab-values.yaml
+
+      - name: Install (lab values)
+        run: |
+          helm install production-debug charts/production-debug --namespace kube-system \
+            -f charts/production-debug/ci/lab-values.yaml \
+            --set image.repository=docker.io/library/production-debug --set image.tag=ci \
+            --wait --timeout 5m
+
+      - name: Admission policies guard production-debug access (live cases)
+        run: bash scripts/test-access-guard.sh kind-pd-helm
+
+      - name: Incident-session policies guard the operator (live cases)
+        run: bash scripts/test-operator-guard.sh kind-pd-helm
+
+      - name: Grant reaper removes expired grants (live)
+        run: bash scripts/test-grant-reaper.sh kind-pd-helm production-debug:ci
+
+      - name: Upgrade changes only what the values change
+        run: |
+          helm upgrade production-debug charts/production-debug --namespace kube-system \
+            -f charts/production-debug/ci/lab-values.yaml \
+            --set image.repository=docker.io/library/production-debug --set image.tag=ci \
+            --set grantReaper.schedule='*/10 * * * *' --wait --timeout 5m
+          [ "$(kubectl get cronjob -n debug-system prod-debug-grant-reaper -o jsonpath='{.spec.schedule}')" = '*/10 * * * *' ]
+          [ "$(helm history production-debug -n kube-system -o json | jq length)" = 2 ]
+
+      - name: Uninstall removes the release and keeps the session namespaces
+        run: |
+          helm uninstall production-debug --namespace kube-system --wait
+          left="$(kubectl get clusterroles,clusterrolebindings,validatingadmissionpolicies,validatingadmissionpolicybindings -o name | grep -E 'prod-debug|production-debug' || true)"
+          [ -z "$left" ] || { echo "left behind: $left"; exit 1; }
+          kubectl get namespace debug-system debug-operator
+          ! kubectl get namespace debug-inspector -o name 2>/dev/null | grep -q . || \
+            kubectl wait --for=delete namespace/debug-inspector --timeout=120s

@@ -14,3 +14,5 @@
 .vscode
 *.md
 !docker/*.md
+# The root Dockerfile installs the package, whose metadata needs README.md
+!README.md

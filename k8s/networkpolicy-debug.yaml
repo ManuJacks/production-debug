@@ -30,7 +30,7 @@ spec:
         - protocol: TCP
           port: 5443
 
-    # 3. Jenkins Controller at http://jenkins.kif.io:8080
+    # 3. Jenkins controller (port 8080); narrow 0.0.0.0/0 to its address
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0

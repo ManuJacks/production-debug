@@ -35,7 +35,7 @@ For live incident operation, read [Operating Model](OPERATING_MODEL.md) first. I
 ## 2. Container Architecture (`docker/`)
 
 ### Design Considerations
-* **Debian vs Alpine**: `debian:bookworm-slim` was chosen over Alpine for glibc eBPF tracing support, official Microsoft Azure CLI performance, and consistent networking utility behavior (`mtr-tiny`, `tcpdump`, `bind9-dnsutils`).
+* **Debian vs Alpine**: `debian:trixie-slim` (Debian 13; bookworm until 0.5.2) was chosen over Alpine for glibc eBPF tracing support, official Microsoft Azure CLI performance, and consistent networking utility behavior (`mtr-tiny`, `tcpdump`, `bind9-dnsutils`).
 * **Non-Root by Default**: The container creates and switches to `debuguser` (`UID 10001`), proving that incident responders do not need root access inside containers to run network queries and cluster inspections.
 
 ### Testing Locally
@@ -87,11 +87,16 @@ securityContext:
 
 ### Deploying Scoped Pod
 ```bash
-kubectl apply -k k8s/
+# The standing install: the Helm chart (ADR 011) or the kustomize files it is generated from.
+helm install production-debug oci://ghcr.io/manujacks/charts/production-debug \
+  --version <version> --namespace kube-system --set image.digest=sha256:<digest>
+# or: kubectl apply -k gitops/clusters/<env>
 scripts/grant-incident-access.sh --env <env> grant <incident-namespace> [--logs]
+kubectl apply -f k8s/debug-pod.yaml   # on demand; expires after 1 h
 kubectl exec -it -n debug-system pod/production-debug -- env INCIDENT_NAMESPACE=<incident-namespace> /bin/bash
 # when the incident closes:
 scripts/grant-incident-access.sh revoke <incident-namespace>
+kubectl delete -f k8s/debug-pod.yaml
 ```
 
 The ServiceAccount has no workload access until it is granted, and only
@@ -115,19 +120,30 @@ through the dedicated `/tmp` and `/tmp/incident-bundle` `emptyDir` mounts.
 
 ## 5. Model Context Protocol (MCP) AI Diagnostic Server (`mcp/`)
 
-The container includes a Model Context Protocol server exposing read-only tools to AI assistants like Claude Desktop, Cursor, and Antigravity over JSON-RPC.
+The container includes a Model Context Protocol server exposing diagnostic tools to AI assistants like Claude Desktop, Cursor, and Antigravity over JSON-RPC (stdio).
+
+### Incident gate and debug log (ADR 010)
+
+Every tool refuses to run until `PRODUCTION_DEBUG_INCIDENT_ID` names the incident (letters, digits, `.`, `_`, `-`, at most 63 characters). The server still starts and lists its tools without it, so registries can inspect it. The ID is read only from the server's environment; no tool can set it. Each call writes one redacted JSON line (incident, tool, arguments, outcome fields, duration) to stderr and to `PRODUCTION_DEBUG_MCP_LOG` if set. In an incident session the MCP pod's main process follows that file, so the operator console reads it with `kubectl logs`.
 
 ### Available Tools:
-1. `run_dns_probe(domain, nameserver)`: Performs sanitized DNS inspection without risk of command injection.
-2. `check_azure_workload_identity()`: Audits Azure Workload Identity variables (`AZURE_CLIENT_ID`, `AZURE_FEDERATED_TOKEN_FILE`) and verifies 169.254.169.254 IMDS metadata without revealing token secrets.
-3. `capture_network_trace_summary(interface, duration_sec)`: Performs non-destructive local packet observation by starting `tcpdump -p` (no promiscuous mode), returning at most 25 packet summaries observed within `duration_sec` (max 30 s; a quiet interface returns what was seen, marked `partial`). It starts a transient subprocess and capture socket, but does not write files, change interface configuration, intentionally transmit packets, or modify Kubernetes/cloud resources. Because it executes an external capture process, its MCP `readOnlyHint` is `false`; callers should treat it as a capability-requiring diagnostic action. It requires `tcpdump` and packet-capture capabilities; the standard restricted pod may reject it because it drops all capabilities.
-4. `generate_incident_bundle(incident_id)`: Calls the incident bundle script to create an archive. The script attempts best-effort redaction of recognized secret patterns and removes certain sensitive filenames; it does not guarantee complete sanitization or tamper-proof storage. Review the bundle before sharing.
+1. `k8s_list_pods`, `k8s_get_events`, `k8s_describe_pod`, `k8s_get_pod_logs`: read-only Kubernetes tools. All run through one function that refuses any `kubectl` verb other than `get`, `describe` and `logs`.
+2. `inspect_worker_registry_trust(node, registry)`: reads the worker inspector's logs in `debug-inspector` (read-only).
+3. `jenkins_get_job_info(jenkins_url, job_name, build_id)`: standard-library HTTP GET to the Jenkins JSON API (read-only).
+4. `check_tls_handshake`, `probe_registry_v2`: launch `openssl` / `curl` against the host you give; non-destructive, annotated `readOnlyHint: false` because they start processes.
+5. `run_dns_probe(domain, nameserver)`: sanitized DNS inspection without risk of command injection.
+6. `check_azure_workload_identity()`: audits Azure Workload Identity variables (`AZURE_CLIENT_ID`, `AZURE_FEDERATED_TOKEN_FILE`) and verifies 169.254.169.254 IMDS metadata without revealing token secrets.
+7. `capture_network_trace_summary(interface, duration_sec)`: non-destructive local packet observation by starting `tcpdump -p` (no promiscuous mode), returning at most 25 packet summaries observed within `duration_sec` (max 30 s; a quiet interface returns what was seen, marked `partial`). It starts a transient subprocess and capture socket, but does not write files, change interface configuration, intentionally transmit packets, or modify Kubernetes/cloud resources. Because it executes an external capture process, its MCP `readOnlyHint` is `false`. It requires `tcpdump` and packet-capture capabilities; the standard restricted pod may reject it because it drops all capabilities.
+8. `generate_incident_bundle(incident_id)`: calls the incident bundle script to create an archive, named for the session's incident (any other ID is refused). The script attempts best-effort redaction of recognized secret patterns and removes certain sensitive filenames; it does not guarantee complete sanitization or tamper-proof storage. Review the bundle before sharing.
+9. `record_diagnosis(summary, likely_cause, evidence, confidence, recommended_actions)`: appends the AI's diagnosis for the incident to `diagnoses.jsonl` and the debug log, for the human operator. An opinion, not an action; annotated `readOnlyHint: false` because it writes a local file.
 
 ### Starting MCP Server:
 ```bash
-python3 mcp/server.py
+PRODUCTION_DEBUG_INCIDENT_ID=SIM-20261204-01 python3 mcp/server.py
 # Or inside the container:
-docker run -i production-debug:latest mcp
+docker run -i -e PRODUCTION_DEBUG_INCIDENT_ID=SIM-20261204-01 production-debug:latest mcp
+# Or, for a real incident, in an incident session:
+scripts/incident-session.sh mcp-config
 ```
 
 ---
