@@ -35,7 +35,7 @@ For live incident operation, read [Operating Model](OPERATING_MODEL.md) first. I
 ## 2. Container Architecture (`docker/`)
 
 ### Design Considerations
-* **Debian vs Alpine**: `debian:bookworm-slim` was chosen over Alpine for glibc eBPF tracing support, official Microsoft Azure CLI performance, and consistent networking utility behavior (`mtr-tiny`, `tcpdump`, `bind9-dnsutils`).
+* **Debian vs Alpine**: `debian:trixie-slim` (Debian 13; bookworm until 0.5.2) was chosen over Alpine for glibc eBPF tracing support, official Microsoft Azure CLI performance, and consistent networking utility behavior (`mtr-tiny`, `tcpdump`, `bind9-dnsutils`).
 * **Non-Root by Default**: The container creates and switches to `debuguser` (`UID 10001`), proving that incident responders do not need root access inside containers to run network queries and cluster inspections.
 
 ### Testing Locally

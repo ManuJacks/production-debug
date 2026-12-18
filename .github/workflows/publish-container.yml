@@ -48,6 +48,24 @@ jobs:
             type=semver,pattern={{version}}
             type=sha,format=short
 
+      # Nothing is pushed or signed unless the image passes the same scan the
+      # kubernetes-in-finance admission check runs (see ci.yml).
+      - name: Build image for the vulnerability gate
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25  # v5
+        with:
+          context: .
+          file: ./docker/Dockerfile
+          load: true
+          tags: production-debug:scan
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Scan for fixed HIGH and CRITICAL vulnerabilities
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            ghcr.io/aquasecurity/trivy:0.68.1@sha256:a93fd67162843c0f749002af9245fe9a2e5edc41445bd71d3949c803e95ef05b \
+            image --exit-code 1 --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            production-debug:scan
+
       - name: Build and push container image
         id: build-push
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25  # v5
@@ -58,6 +76,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac  # v3
